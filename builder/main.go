@@ -1,18 +1,22 @@
 package main
 
 import (
-	"crypto/tls"
+	"context"
 	"flag"
 	"log"
-	"net/http"
 	"os"
+	"os/signal"
 	"strings"
-	"time"
+	"syscall"
+
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/kubeclient"
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/server"
 )
 
 func main() {
-	httpPort := flag.String("http-port", "8080", "HTTP port for local development")
-	httpsPort := flag.String("https-port", "8443", "HTTPS port for TLS serving")
+	httpsAddr := flag.String("https-addr", ":8443", "HTTPS address for the API")
+	healthAddr := flag.String("health-addr", ":8080", "plain HTTP address for /healthz and /readyz only")
 	tlsCert := flag.String("tls-cert", "/var/run/secrets/tls/tls.crt", "Path to TLS certificate")
 	tlsKey := flag.String("tls-key", "/var/run/secrets/tls/tls.key", "Path to TLS key")
 	modifyISO := flag.String("modify-iso", "", "Patch a mounted Windows ISO for unattended EFI (El Torito noprompt) and exit")
@@ -35,70 +39,38 @@ func main() {
 	}
 	mgr := NewManager(k8s, workNS, goldenNS, templateNS)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", mgr.handleHealthz)
-	mux.HandleFunc("/api/v1/builds", func(w http.ResponseWriter, r *http.Request) {
-		switch r.Method {
-		case http.MethodGet:
-			mgr.handleListBuilds(w, r)
-		case http.MethodPost:
-			mgr.handleStartBuild(w, r)
-		default:
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		}
-	})
-	mux.HandleFunc("/api/v1/builds/", mgr.handleGetBuild)
-	mux.HandleFunc("/api/v1/virtio-win", mgr.handleVirtioWin)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
-	handler := withCORS(mux)
-
-	go func() {
-		addr := ":" + *httpPort
-		logf("HTTP on %s (workNS=%s goldenNS=%s)", addr, workNS, goldenNS)
-		srv := &http.Server{
-			Addr:         addr,
-			Handler:      handler,
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 30 * time.Second,
-			IdleTimeout:  120 * time.Second,
-		}
-		if err := srv.ListenAndServe(); err != nil {
-			log.Printf("HTTP server error: %v", err)
-		}
-	}()
-
-	if _, err := os.Stat(*tlsCert); err == nil {
-		addr := ":" + *httpsPort
-		logf("HTTPS on %s", addr)
-		srv := &http.Server{
-			Addr:    addr,
-			Handler: handler,
-			TLSConfig: &tls.Config{
-				MinVersion: tls.VersionTLS12,
-			},
-			ReadTimeout:  15 * time.Second,
-			WriteTimeout: 30 * time.Second,
-			IdleTimeout:  120 * time.Second,
-		}
-		if err := srv.ListenAndServeTLS(*tlsCert, *tlsKey); err != nil {
-			log.Fatalf("HTTPS server error: %v", err)
-		}
-	} else {
-		logf("TLS cert not found, HTTP only")
-		select {}
+	// Caller authorization (backend-security-kit): every request is checked with the
+	// user's own token against the permission table in authz.go. The serving
+	// certificate, ServiceAccount token and cluster CA are always verified.
+	kc, err := kubeclient.InCluster()
+	if err != nil {
+		log.Fatalf("in-cluster client: %v", err)
 	}
-}
+	policy := auth.NewPolicySource(kc, 0, nil)
+	go policy.Run(ctx)
+	authz, err := auth.New(auth.Options{
+		Extension: "oct-windows-builder",
+		Mode:      auth.ModeFromEnv(), // the Deployment sets AUTH_MODE=enforce
+		Client:    kc,
+		Policy:    policy,
+	}, mgr.routes())
+	if err != nil {
+		log.Fatalf("permission table: %v", err)
+	}
+	mgr.access, mgr.mode = kc, authz.EffectiveMode
+	logf("API on %s (HTTPS, auth mode %s), health on %s (workNS=%s goldenNS=%s)", *httpsAddr, authz.EffectiveMode(), *healthAddr, workNS, goldenNS)
 
-func withCORS(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		w.Header().Set("Access-Control-Max-Age", "86400")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	// HTTPS only; the plain port serves health checks and nothing else.
+	if err := server.Run(ctx, server.Config{
+		Addr:       *httpsAddr,
+		HealthAddr: *healthAddr,
+		CertFile:   *tlsCert,
+		KeyFile:    *tlsKey,
+		Handler:    mgr.withBuildTarget(authz.Handler()),
+	}); err != nil {
+		log.Fatalf("server: %v", err)
+	}
 }

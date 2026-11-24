@@ -9,8 +9,21 @@ import (
 
 var dns1123 = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`)
 
+// dns1123Subdomain: dot-separated DNS-1123 labels.
+var dns1123Subdomain = regexp.MustCompile(`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`)
+
 func validDiskName(name string) bool {
 	return len(name) > 0 && len(name) <= 50 && dns1123.MatchString(name)
+}
+
+// validNamespace: a DNS-1123 label (namespace names), at most 63 characters.
+func validNamespace(name string) bool {
+	return len(name) > 0 && len(name) <= 63 && dns1123.MatchString(name)
+}
+
+// validObjectName: a DNS-1123 subdomain (Template names), at most 253 characters.
+func validObjectName(name string) bool {
+	return len(name) > 0 && len(name) <= 253 && dns1123Subdomain.MatchString(name)
 }
 
 // sanitizeURLForLog returns host + path only (no userinfo, query, or fragment).

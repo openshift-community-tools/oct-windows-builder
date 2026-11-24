@@ -1,9 +1,12 @@
 package main
 
 import (
+	"log/slog"
+
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
 	"net/http"
 	"net/url"
 	"strings"
@@ -23,6 +26,11 @@ type Manager struct {
 	cancelled map[string]bool
 	// finishing: cloning the golden disk / updating the template; too late to cancel.
 	finishing map[string]bool
+
+	// Caller authorization (authz.go). access is nil only in tests that don't need it.
+	access accessChecker
+	mode   func() auth.Mode
+	logger *slog.Logger
 }
 
 func NewManager(k8s *K8sClient, workNS, goldenNS, templateNS string) *Manager {
@@ -61,6 +69,16 @@ func (m *Manager) Start(req StartBuildRequest) (*BuildRecord, error) {
 	}
 	if !strings.HasPrefix(req.ISOURL, "http://") && !strings.HasPrefix(req.ISOURL, "https://") {
 		return nil, fmt.Errorf("isoURL must be http or https")
+	}
+	// The permission checks ran against these exact values (authz.go resolveTarget;
+	// empty means the default); reject anything that isn't a valid name rather than
+	// write somewhere unexpected.
+	if (req.GoldenNamespace != "" && !validNamespace(req.GoldenNamespace)) ||
+		(req.TemplateNamespace != "" && !validNamespace(req.TemplateNamespace)) {
+		return nil, fmt.Errorf("goldenNamespace and templateNamespace must be valid namespace names")
+	}
+	if req.TemplateName != "" && !validObjectName(req.TemplateName) {
+		return nil, fmt.Errorf("templateName must be a valid object name")
 	}
 	if strings.TrimSpace(req.Autounattend) == "" {
 		return nil, fmt.Errorf("autounattend XML is required")

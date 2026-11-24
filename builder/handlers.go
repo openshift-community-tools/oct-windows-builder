@@ -3,31 +3,25 @@ package main
 import (
 	"encoding/json"
 	"net/http"
-	"strings"
 )
 
-func (m *Manager) handleHealthz(w http.ResponseWriter, _ *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("ok"))
-}
-
 func (m *Manager) handleListBuilds(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]interface{}{"builds": m.List()})
 }
 
 func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	var req StartBuildRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
+	}
+	// Templates are only written when the request names one, so that check can't
+	// live in the route table (authz.go).
+	if t := m.resolveTarget(req); t.templateName != "" {
+		if code, msg := m.templateAccess(r, t.template); code != 0 {
+			writeJSON(w, code, map[string]string{"error": msg})
+			return
+		}
 	}
 	rec, err := m.Start(req)
 	if err != nil {
@@ -38,26 +32,12 @@ func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleVirtioWin(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
 	writeJSON(w, http.StatusOK, map[string]string{"image": m.clusterVirtioWinImage()})
 }
 
 func (m *Manager) handleGetBuild(w http.ResponseWriter, r *http.Request) {
-	name := strings.TrimPrefix(r.URL.Path, "/api/v1/builds/")
-	name = strings.Trim(name, "/")
-	if strings.HasSuffix(name, "/cancel") {
-		m.handleCancelBuild(w, r, strings.TrimSuffix(name, "/cancel"))
-		return
-	}
-	if name == "" {
-		http.NotFound(w, r)
-		return
-	}
 	m.mu.Lock()
-	rec := m.builds[name]
+	rec := m.builds[r.PathValue("disk")]
 	m.mu.Unlock()
 	if rec == nil {
 		http.NotFound(w, r)
@@ -67,12 +47,8 @@ func (m *Manager) handleGetBuild(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleCancelBuild: POST /api/v1/builds/{disk}/cancel
-func (m *Manager) handleCancelBuild(w http.ResponseWriter, r *http.Request, disk string) {
-	if r.Method != http.MethodPost {
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-		return
-	}
-	rec, err := m.Cancel(disk)
+func (m *Manager) handleCancelBuild(w http.ResponseWriter, r *http.Request) {
+	rec, err := m.Cancel(r.PathValue("disk"))
 	switch err {
 	case nil:
 		writeJSON(w, http.StatusOK, rec)

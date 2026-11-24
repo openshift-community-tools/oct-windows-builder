@@ -203,6 +203,11 @@ spec:
               value: openshift-virtualization-os-images
             - name: TEMPLATE_NAMESPACE
               value: openshift
+            # Caller authorization (backend-security-kit): every API call is checked
+            # with the user's own token. A cluster admin can switch this extension to
+            # audit in the community-tools-policy ConfigMap (backends.oct-windows-builder).
+            - name: AUTH_MODE
+              value: enforce
           ports:
             - containerPort: 8080
               name: http
@@ -220,7 +225,7 @@ spec:
             periodSeconds: 30
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
             initialDelaySeconds: 3
             periodSeconds: 10
@@ -258,10 +263,7 @@ spec:
       protocol: TCP
       port: 8443
       targetPort: 8443
-    - name: http
-      protocol: TCP
-      port: 8080
-      targetPort: 8080
+  # Port 8080 serves only /healthz and /readyz for the kubelet; it isn't exposed.
   selector:
     app: windows-builder
 ---
@@ -280,9 +282,41 @@ spec:
       basePath: /
   proxy:
     - alias: windows-builder
+      # Forward the user's token so the builder can check what the caller may do.
+      authorization: UserToken
       endpoint:
         type: Service
         service:
           name: windows-builder
           namespace: oct-windows-builder
           port: 8443
+---
+# Only the console (through the plugin proxy) may call the builder API, and only the
+# kubelet may reach the health port: no other pod can call the builder directly and
+# skip the console's checks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: windows-builder-console-only
+  namespace: oct-windows-builder
+spec:
+  podSelector:
+    matchLabels:
+      app: windows-builder
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-console
+      ports:
+        - protocol: TCP
+          port: 8443
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/host-network: ""
+      ports:
+        - protocol: TCP
+          port: 8080
