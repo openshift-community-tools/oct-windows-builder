@@ -61,7 +61,9 @@ async function readError(res: Response): Promise<string> {
   }
   try {
     const j = JSON.parse(text) as { error?: string; message?: string };
-    return j.error || j.message || text || res.statusText;
+    // Refusals from the backend's authorization say why in `message` (`error` is the
+    // HTTP status text); the builder's own errors use `error` alone.
+    return j.message || j.error || text || res.statusText;
   } catch {
     return text || res.statusText || `HTTP ${res.status}`;
   }

@@ -19,7 +19,8 @@ func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
 	// live in the route table (authz.go).
 	if t := m.resolveTarget(req); t.templateName != "" {
 		if code, msg := m.templateAccess(r, t.template); code != 0 {
-			writeJSON(w, code, map[string]string{"error": msg})
+			// Same shape as the kit's own refusals: error = status, message = reason.
+			writeJSON(w, code, map[string]string{"error": http.StatusText(code), "message": msg})
 			return
 		}
 	}

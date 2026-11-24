@@ -28,6 +28,12 @@ import (
 //     namespace;
 //   - list or read builds, read the virtio-win image: list DataVolumes in the
 //     default golden-image namespace (what the UI needs to show the builder at all).
+//     OpenShift Virtualization grants that to every authenticated user (the
+//     os-images view role), so reads are effectively open to logged-in users; build
+//     records only hold names, status and the ISO host and path (no credentials,
+//     query strings or Autounattend content), so that is acceptable;
+//   - GET /healthz is public: the plugin polls it through the proxy to show whether
+//     the builder is reachable, and it reveals nothing beyond liveness.
 
 type buildNSKey struct{}
 
@@ -121,6 +127,9 @@ func (m *Manager) routes() []auth.Route {
 		{Pattern: "GET /api/v1/builds/{disk}", Checks: read, Handler: http.HandlerFunc(m.handleGetBuild)},
 		{Pattern: "POST /api/v1/builds/{disk}/cancel", Checks: write(m.recordGoldenNS), Handler: http.HandlerFunc(m.handleCancelBuild)},
 		{Pattern: "GET /api/v1/virtio-win", Checks: read, Handler: http.HandlerFunc(m.handleVirtioWin)},
+		{Pattern: "GET /healthz", Public: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("ok"))
+		})},
 	}
 }
 

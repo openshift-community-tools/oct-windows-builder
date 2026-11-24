@@ -134,6 +134,11 @@ func TestTemplateCheckedOnlyWhenRequested(t *testing.T) {
 		t.Errorf("no template requested: got %d, want 400 from Start (%s)", w.Code, w.Body.String())
 	}
 	w := do(h, "POST", "/api/v1/builds", "imager", startBody(`,"templateName":"windows2k22-server-medium"`))
+	var body struct{ Error, Message string }
+	_ = json.Unmarshal(w.Body.Bytes(), &body)
+	if body.Error != "Forbidden" || !strings.Contains(body.Message, "needs create templates") {
+		t.Errorf("template refusal should use the kit's shape, got %s", w.Body.String())
+	}
 	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "templates") {
 		t.Errorf("template without rights: got %d %s, want 403 naming templates", w.Code, w.Body.String())
 	}
@@ -193,5 +198,13 @@ func TestOversizedStartBodyIsRefused(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{})
 	if w := do(h, "POST", "/api/v1/builds", "nobody", `{"x":"`+strings.Repeat("a", maxStartBody)+`"}`); w.Code != http.StatusRequestEntityTooLarge {
 		t.Errorf("got %d, want 413", w.Code)
+	}
+}
+
+// The plugin polls /healthz through the proxy: it must not need a user or a rule.
+func TestHealthzIsPublic(t *testing.T) {
+	_, h := setup(t, auth.Enforce, map[string][]string{})
+	if w := do(h, "GET", "/healthz", "", ""); w.Code != http.StatusOK {
+		t.Errorf("GET /healthz without a token: got %d, want 200", w.Code)
 	}
 }
