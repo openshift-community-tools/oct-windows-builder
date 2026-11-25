@@ -52,6 +52,7 @@ const golden = "openshift-virtualization-os-images"
 func writer(ns string) []string {
 	return []string{
 		"create cdi.kubevirt.io/datavolumes " + ns,
+		"delete cdi.kubevirt.io/datavolumes " + ns,
 		"create cdi.kubevirt.io/datasources " + ns,
 		"update cdi.kubevirt.io/datasources " + ns,
 	}
@@ -120,7 +121,8 @@ func TestStartChecksRequestedGoldenNamespace(t *testing.T) {
 
 // Writing a DataSource needs update too: Start replaces an existing one.
 func TestStartNeedsDataSourceUpdate(t *testing.T) {
-	_, h := setup(t, auth.Enforce, map[string][]string{"partial": writer(golden)[:2]})
+	w := writer(golden)
+	_, h := setup(t, auth.Enforce, map[string][]string{"partial": {w[0], w[1], w[2]}})
 	if w := do(h, "POST", "/api/v1/builds", "partial", startBody("")); w.Code != http.StatusForbidden {
 		t.Errorf("without update datasources: got %d, want 403", w.Code)
 	}
@@ -206,5 +208,78 @@ func TestHealthzIsPublic(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{})
 	if w := do(h, "GET", "/healthz", "", ""); w.Code != http.StatusOK {
 		t.Errorf("GET /healthz without a token: got %d, want 200", w.Code)
+	}
+}
+
+// Review: a rebuild deletes the existing golden DataVolume, so start needs delete.
+func TestStartNeedsDataVolumeDelete(t *testing.T) {
+	w := writer(golden)
+	_, h := setup(t, auth.Enforce, map[string][]string{"nodelete": {w[0], w[2], w[3]}})
+	r := do(h, "POST", "/api/v1/builds", "nodelete", startBody(""))
+	if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "delete datavolumes") {
+		t.Errorf("without delete datavolumes: got %d %s, want 403 naming delete datavolumes", r.Code, r.Body.String())
+	}
+}
+
+// Review: the body is parsed once and strictly, so trailing data can't make the
+// checks read one namespace while the build writes another.
+func TestTrailingDataBypassIsClosed(t *testing.T) {
+	// "team" may write only to team-golden; the bypass tried to get past the check on
+	// the default namespace while writing to a namespace named in the body.
+	_, h := setup(t, auth.Enforce, map[string][]string{"team": writer(golden)})
+	for name, body := range map[string]string{
+		"one trailing byte":   startBody(`,"goldenNamespace":"victim-ns"`) + ` x`,
+		"second JSON object":  startBody("") + startBody(`,"goldenNamespace":"victim-ns"`),
+		"trailing array":      startBody(`,"goldenNamespace":"victim-ns"`) + `[]`,
+		"broken JSON":         `{"diskName":"win","goldenNamespace":"victim-ns"`,
+		"unknown field":       startBody(`,"goldenNamespaces":"victim-ns"`),
+		"duplicate key trick": `{"diskName":"win","isoURL":"ftp://x/y","autounattend":"x","goldenNamespace":"victim-ns"} {"goldenNamespace":""}`,
+	} {
+		r := do(h, "POST", "/api/v1/builds", "team", body)
+		if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "invalid JSON") {
+			t.Errorf("%s: got %d %s, want 400 invalid JSON before any permission check", name, r.Code, r.Body.String())
+		}
+	}
+	// Trailing whitespace is fine.
+	if r := do(h, "POST", "/api/v1/builds", "team", startBody("")+" \n\t "); r.Code != http.StatusBadRequest || strings.Contains(r.Body.String(), "invalid JSON") {
+		t.Errorf("trailing whitespace: got %d %s, want past the parse (400 from Start)", r.Code, r.Body.String())
+	}
+}
+
+// A request with a namespace the caller may not write to is refused, whatever the
+// encoding: the checked namespace is the parsed one.
+func TestBodyNamespaceIsTheCheckedOne(t *testing.T) {
+	_, h := setup(t, auth.Enforce, map[string][]string{"shared": writer(golden)})
+	r := do(h, "POST", "/api/v1/builds", "shared", startBody(`,"goldenNamespace":"victim-ns"`))
+	if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "victim-ns") {
+		t.Errorf("got %d %s, want 403 naming victim-ns", r.Code, r.Body.String())
+	}
+}
+
+// Parse errors are answered before any access review is made.
+func TestParseErrorsMakeNoAccessReview(t *testing.T) {
+	calls := 0
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": map[string]any{"allowed": true}})
+	}))
+	defer srv.Close()
+	ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	kc, err := kubeclient.New(srv.URL, ca, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := NewManager(nil, "oct-windows-builder", golden, "openshift")
+	authz, err := auth.New(auth.Options{Extension: "oct-windows-builder", Mode: auth.Enforce, Client: kc}, m.routes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.access, m.mode = kc, authz.EffectiveMode
+	h := m.withBuildTarget(authz.Handler())
+	if r := do(h, "POST", "/api/v1/builds", "anyone", startBody("")+" x"); r.Code != http.StatusBadRequest {
+		t.Fatalf("got %d, want 400", r.Code)
+	}
+	if calls != 0 {
+		t.Errorf("%d access reviews made for an unparseable request, want 0", calls)
 	}
 }

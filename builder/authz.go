@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,12 +19,16 @@ import (
 // could do themselves with oc.
 //
 // Rule per route:
-//   - start a build: create DataVolumes, and create and update DataSources, in the
-//     golden-image namespace the build writes to (from the request body, as Start
-//     resolves it); when a template is requested, also create and update Templates
-//     in the template namespace (checked in the handler, see templateAccess);
-//   - cancel a build: the same DataVolume/DataSource rights in that build's golden
-//     namespace;
+//   - start a build: create and delete DataVolumes (a rebuild deletes and
+//     recreates the golden DataVolume), and create and update DataSources, in the
+//     golden-image namespace the build writes to (from the request body, parsed
+//     once and strictly, as Start resolves it); when a template is requested, also
+//     create and update Templates in the template namespace (checked in the
+//     handler, see templateAccess). Everything else the build writes is in the
+//     builder's own namespace;
+//   - cancel a build: the same rights in that build's golden namespace (cancel
+//     only removes the build's own objects in the builder's namespace, but whoever
+//     may cancel a build should be someone who could have started it);
 //   - list or read builds, read the virtio-win image: list DataVolumes in the
 //     default golden-image namespace (what the UI needs to show the builder at all).
 //     OpenShift Virtualization grants that to every authenticated user (the
@@ -35,7 +38,7 @@ import (
 //   - GET /healthz is public: the plugin polls it through the proxy to show whether
 //     the builder is reachable, and it reveals nothing beyond liveness.
 
-type buildNSKey struct{}
+type buildReqKey struct{}
 
 // buildNS is the target of a start request, resolved exactly as Manager.Start does.
 type buildNS struct {
@@ -43,32 +46,56 @@ type buildNS struct {
 }
 
 // maxStartBody bounds the request body read for the permission checks. The server
-// limits bodies as well; this keeps the peek itself cheap.
+// limits bodies as well; this keeps the parse itself cheap.
 const maxStartBody = 1 << 20
 
-// withBuildTarget reads the body of POST /api/v1/builds so the checks can use the
-// namespaces the caller asks for, then restores it for the handler. Other requests
-// pass through untouched.
+// withBuildTarget parses the body of POST /api/v1/builds exactly once, strictly
+// (unknown fields and trailing data are errors), so the permission checks, the
+// template check and Start all see the same request: there is no second decode
+// that could read a different namespace than the one that was checked. Any parse
+// error is answered with 400 before a permission check runs. Other requests pass
+// through untouched.
 func (m *Manager) withBuildTarget(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/builds" {
-			b, err := io.ReadAll(io.LimitReader(r.Body, maxStartBody+1))
+			req, code, msg := decodeStartRequest(r.Body)
 			_ = r.Body.Close()
-			if err != nil {
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "could not read the request"})
+			if code != 0 {
+				writeJSON(w, code, map[string]string{"error": http.StatusText(code), "message": msg})
 				return
 			}
-			if len(b) > maxStartBody {
-				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request too large"})
-				return
-			}
-			var req StartBuildRequest
-			_ = json.Unmarshal(b, &req) // an invalid body is rejected by the handler
-			r = r.WithContext(context.WithValue(r.Context(), buildNSKey{}, m.resolveTarget(req)))
-			r.Body = io.NopCloser(bytes.NewReader(b))
+			r = r.WithContext(context.WithValue(r.Context(), buildReqKey{}, req))
+			r.Body = http.NoBody
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// decodeStartRequest reads one JSON object and nothing else (whitespace aside).
+func decodeStartRequest(body io.Reader) (StartBuildRequest, int, string) {
+	var req StartBuildRequest
+	lr := &io.LimitedReader{R: body, N: maxStartBody + 1}
+	dec := json.NewDecoder(lr)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		if lr.N <= 0 {
+			return req, http.StatusRequestEntityTooLarge, "request too large"
+		}
+		return req, http.StatusBadRequest, "invalid JSON: " + err.Error()
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if lr.N <= 0 {
+			return req, http.StatusRequestEntityTooLarge, "request too large"
+		}
+		return req, http.StatusBadRequest, "invalid JSON: unexpected data after the request object"
+	}
+	return req, 0, ""
+}
+
+// startRequest is the request parsed by withBuildTarget.
+func startRequest(r *http.Request) (StartBuildRequest, bool) {
+	req, ok := r.Context().Value(buildReqKey{}).(StartBuildRequest)
+	return req, ok
 }
 
 // resolveTarget applies the same defaults as Start.
@@ -83,15 +110,11 @@ func (m *Manager) resolveTarget(req StartBuildRequest) buildNS {
 	return t
 }
 
-func targetOf(r *http.Request) (buildNS, bool) {
-	t, ok := r.Context().Value(buildNSKey{}).(buildNS)
-	return t, ok
-}
-
-// startGoldenNS is the golden namespace of a start request.
+// startGoldenNS is the golden namespace of a start request. Without a parsed
+// request (impossible behind withBuildTarget) the check uses the default.
 func (m *Manager) startGoldenNS(r *http.Request) string {
-	if t, ok := targetOf(r); ok {
-		return t.golden
+	if req, ok := startRequest(r); ok {
+		return m.resolveTarget(req).golden
 	}
 	return m.defaultGoldenNS
 }
@@ -117,8 +140,10 @@ func (m *Manager) routes() []auth.Route {
 	ds := func(verb string, ns auth.Extractor) auth.Check {
 		return auth.Check{Verb: verb, Group: "cdi.kubevirt.io", Resource: "datasources", Namespace: ns}
 	}
+	// A build creates the golden DataVolume, or deletes and recreates it when the
+	// disk name already exists (a rebuild), then creates or replaces the DataSource.
 	write := func(ns auth.Extractor) []auth.Check {
-		return []auth.Check{dv("create", ns), ds("create", ns), ds("update", ns)}
+		return []auth.Check{dv("create", ns), dv("delete", ns), ds("create", ns), ds("update", ns)}
 	}
 	read := []auth.Check{dv("list", m.defaultGolden)}
 	return []auth.Route{

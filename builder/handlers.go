@@ -10,8 +10,9 @@ func (m *Manager) handleListBuilds(w http.ResponseWriter, r *http.Request) {
 }
 
 func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
-	var req StartBuildRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	// Parsed once by withBuildTarget; the permission checks used this same value.
+	req, ok := startRequest(r)
+	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON"})
 		return
 	}
