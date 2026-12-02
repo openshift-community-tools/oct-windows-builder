@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cancelBuild, csrfHeaders } from '../builder-api';
+import { builderConfig, cancelBuild, csrfHeaders } from '../builder-api';
 
 describe('csrfHeaders', () => {
   afterEach(() => vi.unstubAllGlobals());
@@ -31,5 +31,24 @@ describe('backend refusals', () => {
     vi.stubGlobal('document', { cookie: '' });
     vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: 'build win is not running' }), { status: 409 })));
     await expect(cancelBuild('win')).rejects.toThrow('build win is not running');
+  });
+});
+
+describe('builderConfig', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it("returns the builder's namespaces", async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ goldenNamespace: 'openshift-virtualization-os-images', templateNamespace: 'openshift' }))),
+    );
+    await expect(builderConfig()).resolves.toEqual({ goldenNamespace: 'openshift-virtualization-os-images', templateNamespace: 'openshift' });
+  });
+  it('is null when the builder refuses, fails or answers without the namespaces', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{"error":"Forbidden"}', { status: 403 })));
+    await expect(builderConfig()).resolves.toBeNull();
+    vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')));
+    await expect(builderConfig()).resolves.toBeNull();
+    vi.stubGlobal('fetch', vi.fn(async () => Promise.reject(new Error('offline'))));
+    await expect(builderConfig()).resolves.toBeNull();
   });
 });

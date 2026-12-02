@@ -60,7 +60,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("permission table: %v", err)
 	}
-	mgr.access, mgr.mode = kc, authz.EffectiveMode
+	mgr.access = kc
 	logf("API on %s (HTTPS, auth mode %s), health on %s (workNS=%s goldenNS=%s)", *httpsAddr, authz.EffectiveMode(), *healthAddr, workNS, goldenNS)
 
 	// HTTPS only; the plain port serves health checks and nothing else.

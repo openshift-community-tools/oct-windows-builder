@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log/slog"
 	"net/http"
 
 	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
@@ -24,13 +23,15 @@ import (
 //     golden-image namespace the build writes to (from the request body, parsed
 //     once and strictly, as Start resolves it); when a template is requested, also
 //     create and update Templates in the template namespace (checked in the
-//     handler, see templateAccess). Everything else the build writes is in the
-//     builder's own namespace;
+//     handler, see templateAccess). Both namespaces must be the configured ones,
+//     where the builder's Roles are (targetError answers 400 otherwise, before any
+//     check). Everything else the build writes is in the builder's own namespace;
 //   - cancel a build: the same rights in that build's golden namespace (cancel
 //     only removes the build's own objects in the builder's namespace, but whoever
 //     may cancel a build should be someone who could have started it);
-//   - list or read builds, read the virtio-win image: list DataVolumes in the
-//     default golden-image namespace (what the UI needs to show the builder at all).
+//   - list or read builds, read the virtio-win image or the builder's namespaces
+//     (GET /api/v1/config): list DataVolumes in the default golden-image namespace
+//     (what the UI needs to show the builder at all).
 //     OpenShift Virtualization grants that to every authenticated user (the
 //     os-images view role), so reads are effectively open to logged-in users; build
 //     records only hold names, status and the ISO host and path (no credentials,
@@ -60,6 +61,11 @@ func (m *Manager) withBuildTarget(next http.Handler) http.Handler {
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/builds" {
 			req, code, msg := decodeStartRequest(r.Body)
 			_ = r.Body.Close()
+			if code == 0 {
+				if msg = m.targetError(req); msg != "" {
+					code = http.StatusBadRequest
+				}
+			}
 			if code != 0 {
 				writeJSON(w, code, map[string]string{"error": http.StatusText(code), "message": msg})
 				return
@@ -90,6 +96,21 @@ func decodeStartRequest(body io.Reader) (StartBuildRequest, int, string) {
 		return req, http.StatusBadRequest, "invalid JSON: unexpected data after the request object"
 	}
 	return req, 0, ""
+}
+
+// targetError refuses a start request that names a golden-image or template
+// namespace other than the configured ones (GOLDEN_IMAGE_NAMESPACE,
+// TEMPLATE_NAMESPACE): the builder's Roles cover only those (deploy/install.yaml),
+// so such a build would fail with a 403 hours later, after the install. The
+// template namespace only counts when a template is named. "" means allowed.
+func (m *Manager) targetError(req StartBuildRequest) string {
+	if req.GoldenNamespace != "" && req.GoldenNamespace != m.defaultGoldenNS {
+		return fmt.Sprintf("the builder can only write golden images to namespace %s (its GOLDEN_IMAGE_NAMESPACE), not %q", m.defaultGoldenNS, req.GoldenNamespace)
+	}
+	if req.TemplateName != "" && req.TemplateNamespace != "" && req.TemplateNamespace != m.defaultTemplateNS {
+		return fmt.Sprintf("the builder can only update Templates in namespace %s (its TEMPLATE_NAMESPACE), not %q: pick a template there, or build the disk without a template", m.defaultTemplateNS, req.TemplateNamespace)
+	}
+	return ""
 }
 
 // startRequest is the request parsed by withBuildTarget.
@@ -152,6 +173,7 @@ func (m *Manager) routes() []auth.Route {
 		{Pattern: "GET /api/v1/builds/{disk}", Checks: read, Handler: http.HandlerFunc(m.handleGetBuild)},
 		{Pattern: "POST /api/v1/builds/{disk}/cancel", Checks: write(m.recordGoldenNS), Handler: http.HandlerFunc(m.handleCancelBuild)},
 		{Pattern: "GET /api/v1/virtio-win", Checks: read, Handler: http.HandlerFunc(m.handleVirtioWin)},
+		{Pattern: "GET /api/v1/config", Checks: read, Handler: http.HandlerFunc(m.handleConfig)},
 		{Pattern: "GET /healthz", Public: true, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			_, _ = w.Write([]byte("ok"))
 		})},
@@ -166,45 +188,27 @@ type accessChecker interface {
 
 // templateAccess checks, as the caller, that they may create and update Templates
 // in ns. The route table can't express "only when the body names a template", so
-// this runs in the start handler and follows the kit's effective mode: enforce
-// answers the error, audit logs a would-be denial and lets the request through.
+// this runs in the start handler. Like the kit's checks on every write, it is
+// enforced whatever AUTH_MODE says (audit and off only apply to reads).
 // It returns 0 when the request may continue, else the HTTP status and message.
 func (m *Manager) templateAccess(r *http.Request, ns string) (int, string) {
-	mode := auth.Enforce
-	if m.mode != nil {
-		mode = m.mode()
-	}
-	if mode == auth.Off || m.access == nil {
+	if m.access == nil {
 		return 0, ""
-	}
-	deny := func(code int, msg string) (int, string) {
-		if mode == auth.Audit {
-			m.log().Warn("would be denied (audit mode)", "route", "POST /api/v1/builds", "reason", msg)
-			return 0, ""
-		}
-		return code, msg
 	}
 	token := auth.UserToken(r.Context())
 	if token == "" {
-		return deny(http.StatusUnauthorized, "no user token: the request must come through the console")
+		return http.StatusUnauthorized, "no user token: the request must come through the console"
 	}
 	for _, verb := range []string{"create", "update"} {
 		ok, _, err := m.access.SelfSubjectAccessReview(r.Context(), token, kubeclient.ResourceAttributes{
 			Namespace: ns, Verb: verb, Group: "template.openshift.io", Resource: "templates",
 		})
 		if err != nil {
-			return deny(http.StatusServiceUnavailable, "could not check permissions: "+err.Error())
+			return http.StatusServiceUnavailable, "could not check permissions: " + err.Error()
 		}
 		if !ok {
-			return deny(http.StatusForbidden, fmt.Sprintf("needs %s templates (template.openshift.io) in %s", verb, ns))
+			return http.StatusForbidden, fmt.Sprintf("needs %s templates (template.openshift.io) in %s", verb, ns)
 		}
 	}
 	return 0, ""
-}
-
-func (m *Manager) log() *slog.Logger {
-	if m.logger != nil {
-		return m.logger
-	}
-	return slog.Default()
 }

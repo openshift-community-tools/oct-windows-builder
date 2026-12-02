@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 )
 
@@ -21,13 +22,19 @@ func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
 	if t := m.resolveTarget(req); t.templateName != "" {
 		if code, msg := m.templateAccess(r, t.template); code != 0 {
 			// Same shape as the kit's own refusals: error = status, message = reason.
+			logf("request denied: POST /api/v1/builds: %d %s", code, msg)
 			writeJSON(w, code, map[string]string{"error": http.StatusText(code), "message": msg})
 			return
 		}
 	}
 	rec, err := m.Start(req)
 	if err != nil {
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		code := http.StatusBadRequest
+		var busy startConflict
+		if errors.As(err, &busy) {
+			code = http.StatusConflict
+		}
+		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusAccepted, rec)
@@ -35,6 +42,18 @@ func (m *Manager) handleStartBuild(w http.ResponseWriter, r *http.Request) {
 
 func (m *Manager) handleVirtioWin(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"image": m.clusterVirtioWinImage()})
+}
+
+// BuilderConfig is GET /api/v1/config: the namespaces the builder writes golden
+// images and Templates to. Its Roles cover only these, so the plugin offers only
+// Templates from templateNamespace.
+type BuilderConfig struct {
+	GoldenNamespace   string `json:"goldenNamespace"`
+	TemplateNamespace string `json:"templateNamespace"`
+}
+
+func (m *Manager) handleConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, BuilderConfig{GoldenNamespace: m.defaultGoldenNS, TemplateNamespace: m.defaultTemplateNS})
 }
 
 func (m *Manager) handleGetBuild(w http.ResponseWriter, r *http.Request) {

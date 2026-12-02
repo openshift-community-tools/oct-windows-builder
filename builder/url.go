@@ -16,11 +16,6 @@ func validDiskName(name string) bool {
 	return len(name) > 0 && len(name) <= 50 && dns1123.MatchString(name)
 }
 
-// validNamespace: a DNS-1123 label (namespace names), at most 63 characters.
-func validNamespace(name string) bool {
-	return len(name) > 0 && len(name) <= 63 && dns1123.MatchString(name)
-}
-
 // validObjectName: a DNS-1123 subdomain (Template names), at most 253 characters.
 func validObjectName(name string) bool {
 	return len(name) > 0 && len(name) <= 253 && dns1123Subdomain.MatchString(name)

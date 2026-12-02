@@ -32,9 +32,7 @@
   "Update an existing template": "Update an existing template",
   "Create a custom template": "Create a custom template",
   "DataVolume only": "DataVolume only",
-  "No Windows Templates found for this family.": "No Windows Templates found for this family.",
   "Custom template name": "Custom template name",
-  "Created in the openshift namespace unless you select an existing Template.": "Created in the openshift namespace unless you select an existing Template.",
   "Template to update": "Template to update",
   "Stock templates already clone this DataSource name. Updating sets DATA_SOURCE_NAME to this DataVolume.": "Stock templates already clone this DataSource name. Updating sets DATA_SOURCE_NAME to this DataVolume.",
   "Storage class": "Storage class",
@@ -50,7 +48,6 @@
   "Optional. Leave empty to use the cluster virtio-win containerDisk (OpenShift Virtualization ConfigMap virtio-win). Do not paste an ISO URL.": "Optional. Leave empty to use the cluster virtio-win containerDisk (OpenShift Virtualization ConfigMap virtio-win). Do not paste an ISO URL.",
   "Start build": "Start build",
   "This replaces DataVolume {{name}} if it already exists, after the new install disk is ready.": "This replaces DataVolume {{name}} if it already exists, after the new install disk is ready.",
-  "You do not have permission to list DataVolumes or Templates.": "You do not have permission to list DataVolumes or Templates.",
   "CDI or KubeVirt is not installed (DataVolume API missing). OpenShift Virtualization is required.": "CDI or KubeVirt is not installed (DataVolume API missing). OpenShift Virtualization is required.",
   "Templates API is not available. You can still enter a custom template name.": "Templates API is not available. You can still enter a custom template name.",
   "No DataVolumes to show until OpenShift Virtualization (CDI) is installed.": "No DataVolumes to show until OpenShift Virtualization (CDI) is installed.",
@@ -127,5 +124,13 @@
   "Created {{name}}.": "Created {{name}}.",
   "{{name}} exists, but its StorageProfile lists no Filesystem claim properties (CDI does not know this driver), so it can't be offered for VM state yet. Add them:": "{{name}} exists, but its StorageProfile lists no Filesystem claim properties (CDI does not know this driver), so it can't be offered for VM state yet. Add them:",
   "{{name}} exists; waiting for CDI to create its StorageProfile.": "{{name}} exists; waiting for CDI to create its StorageProfile.",
-  "Copy the claim properties from {{sc}}": "Copy the claim properties from {{sc}}"
+  "Copy the claim properties from {{sc}}": "Copy the claim properties from {{sc}}",
+  "No Windows Templates for this family in {{namespace}}.": "No Windows Templates for this family in {{namespace}}.",
+  "Waiting for the builder…": "Waiting for the builder…",
+  "Only Templates in {{namespace}} are listed: the builder can update Templates only there.": "Only Templates in {{namespace}} are listed: the builder can update Templates only there.",
+  "Building Windows images needs admin rights.": "Building Windows images needs admin rights.",
+  "Created in the {{namespace}} namespace.": "Created in the {{namespace}} namespace.",
+  "You need permission to create DataVolumes in {{namespace}} to start a build.": "You need permission to create DataVolumes in {{namespace}} to start a build.",
+  "You need permission to create DataVolumes in {{namespace}} to cancel this build.": "You need permission to create DataVolumes in {{namespace}} to cancel this build.",
+  "You can't list DataVolumes in {{namespace}}; build progress may be incomplete.": "You can't list DataVolumes in {{namespace}}; build progress may be incomplete."
 }

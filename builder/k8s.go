@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -19,26 +21,42 @@ type K8sClient struct {
 	client    *http.Client
 }
 
+const (
+	saTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	saCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+)
+
 func NewK8sClient() (*K8sClient, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	port := os.Getenv("KUBERNETES_SERVICE_PORT")
 	if host == "" || port == "" {
 		return nil, fmt.Errorf("KUBERNETES_SERVICE_HOST/PORT not set — not running in-cluster")
 	}
-	tokenPath := "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	if _, err := os.Stat(tokenPath); err != nil {
+	if _, err := os.Stat(saTokenPath); err != nil {
 		return nil, fmt.Errorf("service account token not found: %w", err)
 	}
+	ca, err := os.ReadFile(saCAPath)
+	if err != nil {
+		return nil, fmt.Errorf("service account CA not found: %w", err)
+	}
+	return newK8sClient("https://"+net.JoinHostPort(host, port), ca, saTokenPath)
+}
+
+// newK8sClient trusts only caPEM (the ServiceAccount's cluster CA) for the API
+// server's certificate: the ServiceAccount token is never sent to a server that
+// can't prove it is the API server.
+func newK8sClient(baseURL string, caPEM []byte, tokenPath string) (*K8sClient, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("no certificates in the service account CA bundle")
+	}
 	return &K8sClient{
-		baseURL:   fmt.Sprintf("https://%s:%s", host, port),
+		baseURL:   baseURL,
 		tokenPath: tokenPath,
 		client: &http.Client{
 			Timeout: 60 * time.Second,
 			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{
-					InsecureSkipVerify: true, // in-cluster API server
-					MinVersion:         tls.VersionTLS12,
-				},
+				TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12},
 			},
 		},
 	}, nil
@@ -123,6 +141,35 @@ func (c *K8sClient) Get(path string) (map[string]interface{}, int, error) {
 	return result, code, nil
 }
 
+// Wait loops retry a failed GET this many times, pollRetryWait apart, before
+// giving up (variables so tests don't wait).
+var (
+	pollRetries   = 5
+	pollRetryWait = 3 * time.Second
+)
+
+// getRetrying is Get for the wait loops of a long build: it retries errors that
+// pass on their own (no connection, 403, 429, 5xx) a few times before returning
+// them. While the storefront updates the tool it re-applies the builder's Roles,
+// and for a few seconds the builder's requests can be refused; a build that has
+// been installing Windows for an hour shouldn't fail on that.
+func (c *K8sClient) getRetrying(path string) (map[string]interface{}, int, error) {
+	for i := 0; ; i++ {
+		obj, code, err := c.Get(path)
+		if err == nil || i >= pollRetries || !transientGetError(code) {
+			return obj, code, err
+		}
+		logf("GET %s failed, retrying: %v", path, err)
+		time.Sleep(pollRetryWait)
+	}
+}
+
+// transientGetError: the status of a failed Get (0 when there was no response)
+// that is worth retrying.
+func transientGetError(code int) bool {
+	return code == 0 || code == http.StatusForbidden || code == http.StatusTooManyRequests || code >= 500
+}
+
 func (c *K8sClient) Create(path string, obj map[string]interface{}) (map[string]interface{}, error) {
 	data, code, err := c.request(http.MethodPost, path, obj)
 	if err != nil {
@@ -192,6 +239,18 @@ func nestedString(obj map[string]interface{}, keys ...string) string {
 	return s
 }
 
+// sleeper pauses a build's wait loop for d and reports whether the build was
+// cancelled (Cancel wakes it at once). A nil sleeper sleeps and never cancels.
+type sleeper func(d time.Duration) bool
+
+func (s sleeper) sleep(d time.Duration) bool {
+	if s == nil {
+		time.Sleep(d)
+		return false
+	}
+	return s(d)
+}
+
 func waitPhase(c *K8sClient, path, want string, timeout time.Duration, failed []string) (string, error) {
 	return waitPhaseUntil(c, path, want, timeout, failed, nil)
 }
@@ -199,21 +258,24 @@ func waitPhase(c *K8sClient, path, want string, timeout time.Duration, failed []
 // errCancelled stops a build's wait loops after Cancel.
 var errCancelled = fmt.Errorf("build cancelled")
 
-// waitPhaseUntil is waitPhase that also returns errCancelled once stop() is true.
-func waitPhaseUntil(c *K8sClient, path, want string, timeout time.Duration, failed []string, stop func() bool) (string, error) {
+// waitPhaseUntil is waitPhase that also returns errCancelled once s reports the
+// build cancelled.
+func waitPhaseUntil(c *K8sClient, path, want string, timeout time.Duration, failed []string, s sleeper) (string, error) {
 	deadline := time.Now().Add(timeout)
 	var last string
 	for time.Now().Before(deadline) {
-		if stop != nil && stop() {
+		if s != nil && s(0) {
 			return last, errCancelled
 		}
-		obj, code, err := c.Get(path)
+		obj, code, err := c.getRetrying(path)
 		if err != nil {
 			return last, err
 		}
 		if code == http.StatusNotFound {
 			last = "NotFound"
-			time.Sleep(5 * time.Second)
+			if s.sleep(5 * time.Second) {
+				return last, errCancelled
+			}
 			continue
 		}
 		phase := nestedString(obj, "status", "phase")
@@ -227,7 +289,9 @@ func waitPhaseUntil(c *K8sClient, path, want string, timeout time.Duration, fail
 				return phase, fmt.Errorf("resource entered %s: %s", phase, msg)
 			}
 		}
-		time.Sleep(8 * time.Second)
+		if s.sleep(8 * time.Second) {
+			return last, errCancelled
+		}
 	}
 	return last, fmt.Errorf("timeout waiting for phase %s (last %s)", want, last)
 }

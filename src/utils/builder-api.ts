@@ -131,6 +131,22 @@ export async function clusterVirtioWinImage(): Promise<string> {
   }
 }
 
+/** The namespaces the builder writes golden images and Templates to; its RBAC covers only these. */
+export type BuilderConfig = { goldenNamespace: string; templateNamespace: string };
+
+/** GET /api/v1/config, or null when the builder can't be asked (yet). */
+export async function builderConfig(): Promise<BuilderConfig | null> {
+  try {
+    const res = requireResponse(await fetch(`${BUILDER_PROXY}/api/v1/config`), '/api/v1/config');
+    if (!res.ok) return null;
+    const data = await readJson<Partial<BuilderConfig>>(res, {});
+    if (!data.goldenNamespace || !data.templateNamespace) return null;
+    return { goldenNamespace: data.goldenNamespace, templateNamespace: data.templateNamespace };
+  } catch {
+    return null;
+  }
+}
+
 export async function builderHealth(): Promise<boolean> {
   try {
     const res = await fetch(`${BUILDER_PROXY}/healthz`);

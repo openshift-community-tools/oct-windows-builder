@@ -68,6 +68,20 @@ func TestStripTemplateSysprep(t *testing.T) {
 	if len(disks) != 1 {
 		t.Fatalf("disks=%v", disks)
 	}
+
+	// The builder's answer-file CD under another name, from a ConfigMap (earlier
+	// versions) or a Secret.
+	for _, v := range []map[string]interface{}{
+		{"name": "answers", "configMap": map[string]interface{}{"name": "wb-sysprep-win2k19"}},
+		{"name": "answers", "secret": map[string]interface{}{"secretName": "wb-sysprep-win2k19"}},
+	} {
+		if !isSysprepVolume(v) {
+			t.Errorf("%v must count as the builder's sysprep volume", v)
+		}
+	}
+	if isSysprepVolume(map[string]interface{}{"name": "data", "secret": map[string]interface{}{"secretName": "app-secret"}}) {
+		t.Error("an unrelated Secret volume is not a sysprep volume")
+	}
 }
 
 func TestContainerDiskImageFromVirtioWinCM(t *testing.T) {

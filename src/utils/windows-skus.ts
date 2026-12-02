@@ -235,6 +235,14 @@ export function templateRefOf(t: TemplateKind): string {
   return `${t.metadata.namespace || TEMPLATE_NAMESPACE}/${t.metadata.name}`;
 }
 
+/**
+ * Templates the builder may update: those in its template namespace (GET
+ * /api/v1/config). None while that namespace isn't known.
+ */
+export function templatesInNamespace(templates: TemplateKind[], namespace: string | undefined): TemplateKind[] {
+  return namespace ? templates.filter((t) => t.metadata.namespace === namespace) : [];
+}
+
 /** Prefer *-server-medium or *-desktop-medium when present. */
 export function preferredTemplateRef(templates: TemplateKind[]): string {
   const medium =

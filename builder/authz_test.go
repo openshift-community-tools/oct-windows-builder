@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/auth"
 	"github.com/openshift-community-tools/oct-storefront/backend-security-kit/kubeclient"
@@ -67,7 +68,7 @@ func setup(t *testing.T, mode auth.Mode, allowed map[string][]string) (*Manager,
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.access, m.mode = kc, authz.EffectiveMode
+	m.access = kc
 	return m, m.withBuildTarget(authz.Handler())
 }
 
@@ -96,6 +97,7 @@ func TestNoRolesUserIsRefused(t *testing.T) {
 		{"GET", "/api/v1/builds", ""},
 		{"GET", "/api/v1/builds/custom", ""},
 		{"GET", "/api/v1/virtio-win", ""},
+		{"GET", "/api/v1/config", ""},
 	} {
 		w := do(h, c.method, c.path, "nobody", c.body)
 		if w.Code != http.StatusForbidden {
@@ -107,15 +109,38 @@ func TestNoRolesUserIsRefused(t *testing.T) {
 	}
 }
 
-// The checks use the golden namespace the request asks for, resolved like Start.
-func TestStartChecksRequestedGoldenNamespace(t *testing.T) {
+// The builder's Roles only cover the configured golden-image and template
+// namespaces: a request for another one is refused with 400 before any
+// permission check (a caller with no rights at all gets the 400, not a 403).
+func TestStartRefusesOtherNamespaces(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{"team": writer("team-golden")})
-	if w := do(h, "POST", "/api/v1/builds", "team", startBody(`,"goldenNamespace":"team-golden"`)); w.Code != http.StatusBadRequest {
-		t.Errorf("allowed namespace: got %d, want 400 from Start (%s)", w.Code, w.Body.String())
+	for _, c := range []struct{ name, extra, want string }{
+		{"golden", `,"goldenNamespace":"team-golden"`, "golden images to namespace " + golden},
+		{"template", `,"templateName":"t","templateNamespace":"team-templates"`, "Templates in namespace openshift"},
+	} {
+		for _, token := range []string{"team", "nobody"} {
+			w := do(h, "POST", "/api/v1/builds", token, startBody(c.extra))
+			if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), c.want) {
+				t.Errorf("%s namespace as %s: got %d %s, want 400 naming %q", c.name, token, w.Code, w.Body.String(), c.want)
+			}
+		}
 	}
-	w := do(h, "POST", "/api/v1/builds", "team", startBody("")) // defaults to the shared golden namespace
-	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "datavolumes") {
-		t.Errorf("default namespace: got %d %s, want 403 naming datavolumes", w.Code, w.Body.String())
+	// The configured namespaces, named explicitly, are checked as usual.
+	if w := do(h, "POST", "/api/v1/builds", "team", startBody(`,"goldenNamespace":"`+golden+`"`)); w.Code != http.StatusForbidden {
+		t.Errorf("configured golden namespace without rights there: got %d, want 403", w.Code)
+	}
+}
+
+// Without a template, the template namespace is unused: the UI sends the
+// namespace of the edition's first template even then, so it must not refuse.
+func TestTemplateNamespaceIgnoredWithoutTemplate(t *testing.T) {
+	m, h := setup(t, auth.Enforce, map[string][]string{"imager": writer(golden)})
+	w := do(h, "POST", "/api/v1/builds", "imager", startBody(`,"templateNamespace":"team-templates"`))
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "isoURL must be http or https") {
+		t.Errorf("got %d %s, want past the namespace check (400 from Start's ISO URL check)", w.Code, w.Body.String())
+	}
+	if msg := m.targetError(StartBuildRequest{TemplateNamespace: "team-templates"}); msg != "" {
+		t.Errorf("targetError without a template: %s", msg)
 	}
 }
 
@@ -149,7 +174,8 @@ func TestTemplateCheckedOnlyWhenRequested(t *testing.T) {
 	}
 }
 
-// Cancel is checked in the namespace the build actually writes to.
+// Cancel is checked in the namespace the build actually writes to (a record from
+// an earlier version may name another golden namespace).
 func TestCancelChecksTheBuildsNamespace(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{"team": writer("team-golden"), "shared": writer(golden)})
 	if w := do(h, "POST", "/api/v1/builds/custom/cancel", "team", ""); w.Code == http.StatusForbidden || w.Code == http.StatusUnauthorized {
@@ -163,7 +189,7 @@ func TestCancelChecksTheBuildsNamespace(t *testing.T) {
 // Readers need list DataVolumes in the golden namespace, as the UI does.
 func TestReadersCanList(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{"viewer": {"list cdi.kubevirt.io/datavolumes " + golden}})
-	for _, p := range []string{"/api/v1/builds", "/api/v1/builds/custom", "/api/v1/virtio-win"} {
+	for _, p := range []string{"/api/v1/builds", "/api/v1/builds/custom", "/api/v1/virtio-win", "/api/v1/config"} {
 		if w := do(h, "GET", p, "viewer", ""); w.Code != http.StatusOK {
 			t.Errorf("GET %s: got %d, want 200", p, w.Code)
 		}
@@ -173,25 +199,43 @@ func TestReadersCanList(t *testing.T) {
 	}
 }
 
-// Audit mode logs instead of refusing, including the template check.
-func TestAuditModeLetsRequestsThrough(t *testing.T) {
-	_, h := setup(t, auth.Audit, map[string][]string{})
-	if w := do(h, "POST", "/api/v1/builds", "nobody", startBody(`,"templateName":"t"`)); w.Code != http.StatusBadRequest {
-		t.Errorf("audit: got %d, want 400 from Start (%s)", w.Code, w.Body.String())
+// Audit mode only applies to reads: a read that fails its check is logged and
+// served; writes (start, cancel) and the template check are still refused.
+func TestAuditModeLetsOnlyReadsThrough(t *testing.T) {
+	_, h := setup(t, auth.Audit, map[string][]string{"imager": writer(golden)})
+	for _, p := range []string{"/api/v1/builds", "/api/v1/builds/custom", "/api/v1/virtio-win", "/api/v1/config"} {
+		if w := do(h, "GET", p, "nobody", ""); w.Code != http.StatusOK {
+			t.Errorf("audit GET %s: got %d, want 200 (%s)", p, w.Code, w.Body.String())
+		}
+	}
+	for _, c := range []struct{ path, body string }{
+		{"/api/v1/builds", startBody("")},
+		{"/api/v1/builds/custom/cancel", ""},
+	} {
+		if w := do(h, "POST", c.path, "nobody", c.body); w.Code != http.StatusForbidden {
+			t.Errorf("audit POST %s: got %d, want 403 (%s)", c.path, w.Code, w.Body.String())
+		}
+	}
+	w := do(h, "POST", "/api/v1/builds", "imager", startBody(`,"templateName":"t"`))
+	if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "templates") {
+		t.Errorf("audit, template without rights: got %d %s, want 403 naming templates", w.Code, w.Body.String())
 	}
 }
 
-// Start rejects namespaces and template names that aren't valid names, so the
-// namespace that was checked is the one that is written.
+// Start itself refuses other namespaces too, and template names that aren't
+// valid names, so the namespace that was checked is the one that is written.
 func TestStartRejectsInvalidNames(t *testing.T) {
 	m := NewManager(nil, "oct-windows-builder", golden, "openshift")
-	for _, req := range []StartBuildRequest{
-		{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", GoldenNamespace: " " + golden},
-		{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", TemplateNamespace: "Bad_NS"},
-		{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", TemplateName: "../x"},
+	for _, c := range []struct {
+		req  StartBuildRequest
+		want string
+	}{
+		{StartBuildRequest{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", GoldenNamespace: " " + golden}, "golden images to namespace"},
+		{StartBuildRequest{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", TemplateName: "t", TemplateNamespace: "Bad_NS"}, "Templates in namespace"},
+		{StartBuildRequest{DiskName: "win", ISOURL: "https://x/y.iso", Autounattend: "x", TemplateName: "../x"}, "valid object name"},
 	} {
-		if _, err := m.Start(req); err == nil || !strings.Contains(err.Error(), "valid") {
-			t.Errorf("%+v: got %v, want a validation error", req, err)
+		if _, err := m.Start(c.req); err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%+v: got %v, want an error naming %q", c.req, err, c.want)
 		}
 	}
 }
@@ -246,13 +290,13 @@ func TestTrailingDataBypassIsClosed(t *testing.T) {
 	}
 }
 
-// A request with a namespace the caller may not write to is refused, whatever the
-// encoding: the checked namespace is the parsed one.
+// A request naming another namespace is refused, whatever the encoding: the
+// namespace that is checked is the parsed one.
 func TestBodyNamespaceIsTheCheckedOne(t *testing.T) {
 	_, h := setup(t, auth.Enforce, map[string][]string{"shared": writer(golden)})
 	r := do(h, "POST", "/api/v1/builds", "shared", startBody(`,"goldenNamespace":"victim-ns"`))
-	if r.Code != http.StatusForbidden || !strings.Contains(r.Body.String(), "victim-ns") {
-		t.Errorf("got %d %s, want 403 naming victim-ns", r.Code, r.Body.String())
+	if r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), "victim-ns") {
+		t.Errorf("got %d %s, want 400 naming victim-ns", r.Code, r.Body.String())
 	}
 }
 
@@ -274,12 +318,58 @@ func TestParseErrorsMakeNoAccessReview(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m.access, m.mode = kc, authz.EffectiveMode
+	m.access = kc
 	h := m.withBuildTarget(authz.Handler())
 	if r := do(h, "POST", "/api/v1/builds", "anyone", startBody("")+" x"); r.Code != http.StatusBadRequest {
 		t.Fatalf("got %d, want 400", r.Code)
 	}
 	if calls != 0 {
 		t.Errorf("%d access reviews made for an unparseable request, want 0", calls)
+	}
+}
+
+// The plugin reads the builder's namespaces (it offers only Templates the builder
+// may update); a reader gets them, nothing more.
+func TestConfigReturnsTheConfiguredNamespaces(t *testing.T) {
+	_, h := setup(t, auth.Enforce, map[string][]string{"viewer": {"list cdi.kubevirt.io/datavolumes " + golden}})
+	w := do(h, "GET", "/api/v1/config", "viewer", "")
+	var got map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("got %d %s", w.Code, w.Body.String())
+	}
+	if want := map[string]string{"goldenNamespace": golden, "templateNamespace": "openshift"}; fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// Start for a disk whose build is still running is a conflict (409), not a bad
+// request. A cancelled build that is still stopping is waited for briefly.
+func TestStartConflicts(t *testing.T) {
+	m, h := setup(t, auth.Enforce, map[string][]string{"imager": writer(golden)})
+	wait := cancelledStopWait
+	t.Cleanup(func() { cancelledStopWait = wait })
+	cancelledStopWait = 50 * time.Millisecond
+	body := `{"diskName":"win","isoURL":"https://isos.example/w.iso","autounattend":"x","virtioImage":"registry.example/virtio-win:1"}`
+
+	m.mu.Lock()
+	m.begin("win")
+	m.mu.Unlock()
+	if w := do(h, "POST", "/api/v1/builds", "imager", body); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "already running") {
+		t.Errorf("running build: got %d %s, want 409 already running", w.Code, w.Body.String())
+	}
+	m.mu.Lock()
+	m.cancelled["win"] = true
+	m.mu.Unlock()
+	if w := do(h, "POST", "/api/v1/builds", "imager", body); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "still stopping") {
+		t.Errorf("cancelled build that doesn't stop: got %d %s, want 409 still stopping", w.Code, w.Body.String())
+	}
+	// One that stops while Start waits: the new build starts.
+	cancelledStopWait = 10 * time.Second
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		m.done("win")
+	}()
+	if w := do(h, "POST", "/api/v1/builds", "imager", body); w.Code != http.StatusAccepted {
+		t.Errorf("cancelled build that stops: got %d %s, want 202", w.Code, w.Body.String())
 	}
 }
