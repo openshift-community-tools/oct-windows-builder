@@ -7,7 +7,8 @@ import { IsoType, normalizeSkuKey } from './windows-skus';
  * https://github.com/OOsemka/gitops-demo/tree/main/win2k19
  * That tree’s Autounattend has **no ProductKey**, ImageInstall `/IMAGE/INDEX`
  * **2** (Standard Desktop Experience) only — no `/IMAGE/NAME`. The answer file
- * is a ConfigMap CD key `autounattend.xml` (not a KubeVirt sysprep volume).
+ * is a ConfigMap CD key `autounattend.xml` (not a KubeVirt sysprep volume); the
+ * builder mounts the same CD from a Secret, because the answer file can hold passwords.
  * INDEX 2 + NAME `SERVERDATACENTER` conflict; do not combine them.
  * GitOps put virtio-win on E: and scripts on F:; FirstLogon called
  * `f:\\post-install.ps1` (Cloudbase-Init + sysprep). This plugin does **not**
@@ -43,7 +44,7 @@ import { IsoType, normalizeSkuKey } from './windows-skus';
  * https://learn.microsoft.com/en-us/windows-server/get-started/kms-client-activation-keys
  *
  * No Cloudbase-Init. FirstLogon installs virtio-win-gt + qemu-ga from the
- * standard CNV virtio-win CD (letters D–G; the Autounattend ConfigMap CD must
+ * standard CNV virtio-win CD (letters D–G; the Autounattend CD must
  * not steal E:), deletes cached Panther/Sysprep unattend files, then
  * sysprep /generalize /oobe /shutdown /mode:vm. Temporary AutoLogon password
  * is a placeholder — never log it or product keys.
@@ -141,7 +142,7 @@ function driverPathsXml(folders: string[]): string {
   const kinds = ['viostor', 'NetKVM', 'Balloon'];
   let i = 1;
   const lines: string[] = [];
-  // Install VM CDs: Windows ISO, virtio-win, Autounattend ConfigMap. Letter
+  // Install VM CDs: Windows ISO, virtio-win, Autounattend (Secret). Letter
   // assignment varies; list D–G so WinPE finds viostor/NetKVM/Balloon on the
   // virtio-win containerDisk instead of the answer-file CD (that used to be E:).
   for (const letter of VIRTIO_CD_LETTERS) {

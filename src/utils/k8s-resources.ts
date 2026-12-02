@@ -1,4 +1,17 @@
-import { K8sModel, K8sResourceCommon } from '@openshift-console/dynamic-plugin-sdk';
+import { K8sGroupVersionKind, K8sModel, K8sResourceCommon, WatchK8sResource } from '@openshift-console/dynamic-plugin-sdk';
+
+/**
+ * A list watch in one namespace, or no watch (null) while the namespace isn't
+ * known or the kind isn't served. Never cluster-wide: the page lists what the
+ * builder works with, in the namespaces it reports (GET /api/v1/config).
+ */
+export function listInNamespace(
+  groupVersionKind: K8sGroupVersionKind,
+  namespace: string | undefined,
+  served: boolean,
+): WatchK8sResource | null {
+  return served && namespace ? { groupVersionKind, isList: true, namespaced: true, namespace } : null;
+}
 
 export const DataVolumeModel: K8sModel = {
   apiVersion: 'v1beta1',

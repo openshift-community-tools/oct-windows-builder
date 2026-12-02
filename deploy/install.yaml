@@ -14,9 +14,22 @@ metadata:
     app: windows-builder
     app.kubernetes.io/part-of: oct-windows-builder
 ---
-# Least privilege for golden-image builds. Not cluster-admin.
-# DVs/VMs/Templates/PVCs/ConfigMaps across namespaces (CNV golden images live
-# in openshift-virtualization-os-images; Templates typically in openshift).
+# Builder RBAC: Roles in exactly the three namespaces the builder works in, and one
+# cluster-wide read. Not cluster-admin, and nothing it can write outside them.
+#   oct-windows-builder                 the build: ISO import, install disk and VM,
+#                                       Autounattend Secret, build records, ISO patch Job
+#   openshift-virtualization-os-images  the golden DataVolume and its DataSource
+#                                       (GOLDEN_IMAGE_NAMESPACE)
+#   openshift                           Templates pointed at the golden disk
+#                                       (TEMPLATE_NAMESPACE)
+# The builder refuses requests for any other golden-image or template namespace.
+# Both namespaces exist on every cluster with OpenShift Virtualization, which this
+# tool requires (the storefront refuses a bundle whose namespaces don't exist).
+#
+# The ClusterRole keeps its name so that an update narrows the old, broad one in place.
+# It only reads OpenShift Virtualization's virtio-win ConfigMap, by name (its
+# namespace differs between distributions; list works with a metadata.name field
+# selector).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -25,25 +38,9 @@ metadata:
     app: windows-builder
     app.kubernetes.io/part-of: oct-windows-builder
 rules:
-  - apiGroups: ["cdi.kubevirt.io"]
-    resources: ["datavolumes", "datasources"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # CDI clone webhook: create datavolumes/source in the clone *source* namespace.
-  # Parent "datavolumes" does not grant the /source subresource (CNV os-images view Role).
-  - apiGroups: ["cdi.kubevirt.io"]
-    resources: ["datavolumes/source"]
-    verbs: ["create"]
-  - apiGroups: ["kubevirt.io"]
-    resources: ["virtualmachines", "virtualmachineinstances"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["template.openshift.io"]
-    resources: ["templates"]
-    verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: [""]
-    resources: ["configmaps", "persistentvolumeclaims"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["storage.k8s.io"]
-    resources: ["storageclasses"]
+    resources: ["configmaps"]
+    resourceNames: ["virtio-win"]
     verbs: ["get", "list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -62,7 +59,7 @@ subjects:
     name: windows-builder
     namespace: oct-windows-builder
 ---
-# Jobs patch the ISO PVC in this namespace (El Torito noprompt). Not cluster-admin.
+# The build's own objects, in the builder's namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -72,25 +69,122 @@ metadata:
     app: windows-builder
     app.kubernetes.io/part-of: oct-windows-builder
 rules:
+  # ISO import and install disk (patch: the ISO's El Torito annotation).
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["datavolumes"]
+    verbs: ["get", "create", "patch", "delete"]
+  # CDI's clone webhook checks create on datavolumes/source in the clone's source
+  # namespace (this one) when the install disk is cloned to the golden image. The
+  # parent "datavolumes" rule doesn't grant the subresource.
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["datavolumes/source"]
+    verbs: ["create"]
+  # The install VM.
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachines"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: ["kubevirt.io"]
+    resources: ["virtualmachineinstances"]
+    verbs: ["get", "delete"]
+  # Build records (wb-build-<disk>); delete also removes the wb-sysprep-<disk>
+  # ConfigMaps earlier versions kept the Autounattend in.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get", "list", "create", "update", "delete"]
+  # The Autounattend (it can hold passwords) is kept in Secret wb-sysprep-<disk>
+  # while a build runs. The builder never reads Secrets back.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create", "delete"]
+  # The PVCs behind the ISO import and install disk (size on resume, cleanup).
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["get", "delete"]
+  # The Job that patches the ISO for unattended EFI boot (El Torito noprompt).
   - apiGroups: ["batch"]
     resources: ["jobs"]
-    verbs: ["get", "list", "watch", "create", "delete"]
+    verbs: ["get", "create", "delete"]
+  # The builder's own pod (its image, for the Job), and the logs of the install
+  # VM's pod (Windows update progress) and the Job's pod (errors).
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["pods/log"]
     verbs: ["get"]
-  # Cross-namespace clone from this work NS into openshift-virtualization-os-images.
-  - apiGroups: ["cdi.kubevirt.io"]
-    resources: ["datavolumes/source"]
-    verbs: ["create"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: oct-windows-builder
   namespace: oct-windows-builder
+  labels:
+    app: windows-builder
+    app.kubernetes.io/part-of: oct-windows-builder
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oct-windows-builder
+subjects:
+  - kind: ServiceAccount
+    name: windows-builder
+    namespace: oct-windows-builder
+---
+# The golden image (GOLDEN_IMAGE_NAMESPACE): a rebuild replaces the DataVolume, then
+# creates or updates the DataSource that Windows Templates point at.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oct-windows-builder
+  namespace: openshift-virtualization-os-images
+  labels:
+    app: windows-builder
+    app.kubernetes.io/part-of: oct-windows-builder
+rules:
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["datavolumes"]
+    verbs: ["get", "create", "delete"]
+  - apiGroups: ["cdi.kubevirt.io"]
+    resources: ["datasources"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oct-windows-builder
+  namespace: openshift-virtualization-os-images
+  labels:
+    app: windows-builder
+    app.kubernetes.io/part-of: oct-windows-builder
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: oct-windows-builder
+subjects:
+  - kind: ServiceAccount
+    name: windows-builder
+    namespace: oct-windows-builder
+---
+# Templates (TEMPLATE_NAMESPACE): point an existing Windows Template at the golden
+# disk, or create a custom one.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: oct-windows-builder
+  namespace: openshift
+  labels:
+    app: windows-builder
+    app.kubernetes.io/part-of: oct-windows-builder
+rules:
+  - apiGroups: ["template.openshift.io"]
+    resources: ["templates"]
+    verbs: ["get", "create", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: oct-windows-builder
+  namespace: openshift
   labels:
     app: windows-builder
     app.kubernetes.io/part-of: oct-windows-builder
@@ -122,7 +216,7 @@ spec:
     spec:
       containers:
         - name: plugin
-          image: quay.io/openshift-community-tools/oct-windows-builder:1.1.1-ocp4.22
+          image: quay.io/openshift-community-tools/oct-windows-builder:1.2.0-ocp4.22
           ports:
             - containerPort: 9443
               protocol: TCP
@@ -175,8 +269,16 @@ metadata:
   namespace: oct-windows-builder
   labels:
     app: windows-builder
+  annotations:
+    # Env vars an admin may tune that a storefront update keeps. Not the golden-image
+    # or template namespace: the builder's Roles are tied to them.
+    communitytools.io/preserve-env: "AUTH_MODE"
 spec:
   replicas: 1
+  # One builder at a time: during a rolling update the old and new pod would both
+  # resume and drive the same builds. The new pod resumes them after the old exits.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: windows-builder
@@ -188,7 +290,7 @@ spec:
       serviceAccountName: windows-builder
       containers:
         - name: windows-builder
-          image: quay.io/openshift-community-tools/oct-windows-builder-builder:1.1.1-ocp4.22
+          image: quay.io/openshift-community-tools/oct-windows-builder-builder:1.2.0-ocp4.22
           env:
             - name: POD_NAMESPACE
               valueFrom:
@@ -199,10 +301,17 @@ spec:
                 fieldRef:
                   fieldPath: metadata.name
             # Product defaults (CNV), not lab names. Empty StorageClass = cluster default.
+            # The builder's Roles are in these two namespaces (above): change both
+            # together. Not in preserve-env, so the bundle's values win on an update.
             - name: GOLDEN_IMAGE_NAMESPACE
               value: openshift-virtualization-os-images
             - name: TEMPLATE_NAMESPACE
               value: openshift
+            # Caller authorization (backend-security-kit): every API call is checked
+            # with the user's own token. A cluster admin can switch this extension to
+            # audit in the community-tools-policy ConfigMap (backends.oct-windows-builder).
+            - name: AUTH_MODE
+              value: enforce
           ports:
             - containerPort: 8080
               name: http
@@ -220,7 +329,7 @@ spec:
             periodSeconds: 30
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 8080
             initialDelaySeconds: 3
             periodSeconds: 10
@@ -258,10 +367,7 @@ spec:
       protocol: TCP
       port: 8443
       targetPort: 8443
-    - name: http
-      protocol: TCP
-      port: 8080
-      targetPort: 8080
+  # Port 8080 serves only /healthz and /readyz for the kubelet; it isn't exposed.
   selector:
     app: windows-builder
 ---
@@ -280,6 +386,7 @@ spec:
       basePath: /
   proxy:
     - alias: windows-builder
+      # Forward the user's token so the builder can check what the caller may do.
       authorization: UserToken
       endpoint:
         type: Service
@@ -287,3 +394,33 @@ spec:
           name: windows-builder
           namespace: oct-windows-builder
           port: 8443
+---
+# Only the console (through the plugin proxy) may call the builder API, and only the
+# kubelet may reach the health port: no other pod can call the builder directly and
+# skip the console's checks.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: windows-builder-console-only
+  namespace: oct-windows-builder
+spec:
+  podSelector:
+    matchLabels:
+      app: windows-builder
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: openshift-console
+      ports:
+        - protocol: TCP
+          port: 8443
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              policy-group.network.openshift.io/host-network: ""
+      ports:
+        - protocol: TCP
+          port: 8080

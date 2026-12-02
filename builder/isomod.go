@@ -11,7 +11,9 @@ import (
 
 const eltoritoAnnotation = "oct-windows-builder/eltorito"
 
-func (m *Manager) patchISOForUnattendedEFI(isoName string) error {
+// patchISOForUnattendedEFI runs the ISO patch Job and waits for it; it returns
+// errCancelled once s reports the build cancelled (a cancel also deletes the Job).
+func (m *Manager) patchISOForUnattendedEFI(isoName string, s sleeper) error {
 	if m.alreadyNoprompt(isoName) {
 		logf("ISO %s already annotated noprompt", isoName)
 		return nil
@@ -20,23 +22,17 @@ func (m *Manager) patchISOForUnattendedEFI(isoName string) error {
 	if err != nil {
 		return err
 	}
-	jobName := "wb-noprompt-" + isoName
-	if strings.HasPrefix(isoName, "wb-iso-") {
-		jobName = "wb-noprompt-" + strings.TrimPrefix(isoName, "wb-iso-")
-	}
-	if len(jobName) > 63 {
-		jobName = jobName[:63]
-		jobName = strings.Trim(jobName, "-")
-	}
-
-	jobPath := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", m.workNS, jobName)
-	_ = m.k8s.Delete(jobPath)
+	jobName := nopromptJobName(isoName)
+	jobPath := m.jobPath(jobName)
+	m.deletePatchJob(isoName)
 	for i := 0; i < 30; i++ {
 		_, code, _ := m.k8s.Get(jobPath)
 		if code == http.StatusNotFound {
 			break
 		}
-		time.Sleep(2 * time.Second)
+		if s.sleep(2 * time.Second) {
+			return errCancelled
+		}
 	}
 
 	mode := m.pvcVolumeMode(isoName)
@@ -44,11 +40,39 @@ func (m *Manager) patchISOForUnattendedEFI(isoName string) error {
 	if _, err := m.k8s.Create(fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs", m.workNS), job); err != nil {
 		return fmt.Errorf("create ISO patch Job: %w", err)
 	}
-	if err := m.waitJob(jobName, 15*time.Minute); err != nil {
+	if err := m.waitJob(jobName, 15*time.Minute, s); err != nil {
 		return err
 	}
 	m.annotateDV(isoName, eltoritoAnnotation, "noprompt")
+	// Its pod (and log) goes with the Job: keep the patch details in the builder log.
+	for _, line := range strings.Split(m.jobLogSnippet(jobName), "\n") {
+		logf("ISO patch Job: %s", line)
+	}
+	m.deletePatchJob(isoName)
 	return nil
+}
+
+// nopromptJobName is the ISO patch Job's name for ISO DataVolume isoName.
+func nopromptJobName(isoName string) string {
+	name := "wb-noprompt-" + strings.TrimPrefix(isoName, "wb-iso-")
+	if len(name) > 63 {
+		name = strings.Trim(name[:63], "-")
+	}
+	return name
+}
+
+func (m *Manager) jobPath(name string) string {
+	return fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", m.workNS, name)
+}
+
+// deletePatchJob deletes the ISO patch Job of isoName with its pod. A finished
+// Job's pod keeps the ISO PVC in use: until it is gone, deleting or replacing the
+// ISO waits. Background propagation lets the garbage collector delete the pod (a
+// Job's default is to orphan it); the builder itself never deletes pods.
+func (m *Manager) deletePatchJob(isoName string) {
+	if err := m.k8s.Delete(m.jobPath(nopromptJobName(isoName)) + "?propagationPolicy=Background"); err != nil {
+		logf("delete ISO patch Job for %s: %v", isoName, err)
+	}
 }
 
 func (m *Manager) alreadyNoprompt(isoName string) bool {
@@ -204,19 +228,27 @@ func (m *Manager) nopromptJob(jobName, pvcName, image, volumeMode string) map[st
 	}
 }
 
-func (m *Manager) waitJob(name string, timeout time.Duration) error {
-	path := fmt.Sprintf("/apis/batch/v1/namespaces/%s/jobs/%s", m.workNS, name)
+// jobPollWait is the pause between checks of the ISO patch Job (a variable so
+// tests don't wait).
+var jobPollWait = 4 * time.Second
+
+// waitJob waits for the ISO patch Job, which already exists, to succeed. It stops
+// with errCancelled once s reports the build cancelled (nil: never), and fails
+// when the Job is gone (a cancel deletes it).
+func (m *Manager) waitJob(name string, timeout time.Duration, s sleeper) error {
+	path := m.jobPath(name)
 	deadline := time.Now().Add(timeout)
 	var last string
 	for time.Now().Before(deadline) {
-		obj, code, err := m.k8s.Get(path)
+		if s != nil && s(0) {
+			return errCancelled
+		}
+		obj, code, err := m.k8s.getRetrying(path)
 		if err != nil {
 			return err
 		}
 		if code == http.StatusNotFound {
-			last = "NotFound"
-			time.Sleep(3 * time.Second)
-			continue
+			return fmt.Errorf("ISO patch Job was deleted")
 		}
 		st := nestedMap(obj, "status")
 		if st != nil {
@@ -232,7 +264,9 @@ func (m *Manager) waitJob(name string, timeout time.Duration) error {
 				last = "Pending"
 			}
 		}
-		time.Sleep(4 * time.Second)
+		if s.sleep(jobPollWait) {
+			return errCancelled
+		}
 	}
 	return fmt.Errorf("timeout waiting for ISO patch Job (last %s)", last)
 }
@@ -274,7 +308,11 @@ func (m *Manager) annotateDV(name, key, val string) {
 	}
 }
 
-func (m *Manager) deleteInstallVM(name string) error {
+// vmReleaseGrace gives the install VM's pod time to let go of the ISO volume
+// before the patch Job mounts it (a variable so tests don't wait).
+var vmReleaseGrace = 5 * time.Second
+
+func (m *Manager) deleteInstallVM(name string, s sleeper) error {
 	vmPath := fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/%s", m.workNS, name)
 	vmiPath := fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachineinstances/%s", m.workNS, name)
 	_ = m.k8s.Delete(vmPath)
@@ -284,10 +322,14 @@ func (m *Manager) deleteInstallVM(name string) error {
 		_, vmCode, _ := m.k8s.Get(vmPath)
 		_, vmiCode, _ := m.k8s.Get(vmiPath)
 		if vmCode == http.StatusNotFound && vmiCode == http.StatusNotFound {
-			time.Sleep(5 * time.Second)
+			if s.sleep(vmReleaseGrace) {
+				return errCancelled
+			}
 			return nil
 		}
-		time.Sleep(3 * time.Second)
+		if s.sleep(3 * time.Second) {
+			return errCancelled
+		}
 	}
 	return fmt.Errorf("timeout deleting install VM %s", name)
 }

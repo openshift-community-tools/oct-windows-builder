@@ -1,4 +1,5 @@
 import {
+  checkAccess,
   DocumentTitle,
   K8sResourceCommon,
   ListPageHeader,
@@ -30,12 +31,15 @@ import {
   TextArea,
   TextInput,
   Title,
+  Tooltip,
 } from '@patternfly/react-core';
 import { Table, Thead, Tr, Th, Tbody, Td } from '@patternfly/react-table';
-import React, { Component, ErrorInfo, FC, ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
+import React, { Component, ErrorInfo, FC, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { recommendedAutounattend } from '../utils/autounattend';
 import {
+  builderConfig,
+  BuilderConfig,
   builderHealth,
   BuildRecord,
   cancelBuild,
@@ -49,11 +53,9 @@ import {
   DataVolumeModel,
   DataSourceKind,
   DataSourceModel,
-  GOLDEN_IMAGE_NAMESPACE,
   PLUGIN_NAMESPACE,
   StorageClassKind,
   StorageClassModel,
-  TEMPLATE_NAMESPACE,
   TemplateKind,
   TemplateModel,
   dvStorageClass,
@@ -64,6 +66,7 @@ import {
   isForbiddenError,
   isMissingCrdError,
   isValidDiskName,
+  listInNamespace,
   phaseToUi,
   virtioImageFromTemplate,
 } from '../utils/k8s-resources';
@@ -81,6 +84,7 @@ import {
   isoHintForSku,
   preferredTemplateRef,
   templateRefOf,
+  templatesInNamespace,
 } from '../utils/windows-skus';
 import dashboardLogger from '../utils/logger';
 import CommunityDisclaimer from './CommunityDisclaimer';
@@ -215,16 +219,16 @@ const WindowsBuilderPageInner: FC = () => {
   const hasSc = isDiscoveredModel(scModel);
   const tplMissing = !modelsInFlight && !hasTpl;
 
-  const [dvGolden, dvGoldenLoaded, dvGoldenErr] = useK8sWatchResource<K8sResourceCommon[]>(
-    hasDv
-      ? {
-          groupVersionKind: DV_GVK,
-          isList: true,
-          namespaced: true,
-          namespace: GOLDEN_IMAGE_NAMESPACE,
-        }
-      : null,
-  );
+  // The namespaces the builder writes golden images and Templates to (GET
+  // /api/v1/config): the page watches those, nothing hardcoded and no
+  // cluster-wide Template list, so users who may only list Templates there can
+  // still pick one.
+  const [builderCfg, setBuilderCfg] = useState<BuilderConfig | null>(null);
+  const builderCfgLoaded = useRef(false);
+  const goldenNS = builderCfg?.goldenNamespace;
+  const templateNS = builderCfg?.templateNamespace;
+
+  const [dvGolden, dvGoldenLoaded, dvGoldenErr] = useK8sWatchResource<K8sResourceCommon[]>(listInNamespace(DV_GVK, goldenNS, hasDv));
 
   const [dvWork, dvWorkLoaded, dvWorkErr] = useK8sWatchResource<K8sResourceCommon[]>(
     hasDv
@@ -237,25 +241,10 @@ const WindowsBuilderPageInner: FC = () => {
       : null,
   );
 
-  const [dataSources] = useK8sWatchResource<K8sResourceCommon[]>(
-    hasDs
-      ? {
-          groupVersionKind: DS_GVK,
-          isList: true,
-          namespaced: true,
-          namespace: GOLDEN_IMAGE_NAMESPACE,
-        }
-      : null,
-  );
+  const [dataSources] = useK8sWatchResource<K8sResourceCommon[]>(listInNamespace(DS_GVK, goldenNS, hasDs));
 
   const [templates, templatesLoaded, templatesErr] = useK8sWatchResource<K8sResourceCommon[]>(
-    hasTpl
-      ? {
-          groupVersionKind: TPL_GVK,
-          isList: true,
-          namespaced: true,
-        }
-      : null,
+    listInNamespace(TPL_GVK, templateNS, hasTpl),
   );
 
   const [storageClasses, scLoaded] = useK8sWatchResource<K8sResourceCommon[]>(
@@ -308,7 +297,11 @@ const WindowsBuilderPageInner: FC = () => {
   const isoHint = isoHintForSku(sku === CUSTOM_SKU ? CUSTOM_SKU : sku);
   const isClient = isClientSku(sku) && sku !== CUSTOM_SKU;
   const showEditionPicker = isClient && isoType === 'consumer';
-  const familyTemplates = selectedFamily?.templates || [];
+  // Only Templates the builder may update: its Roles cover one template namespace.
+  const familyTemplates = useMemo(
+    () => templatesInNamespace(selectedFamily?.templates || [], templateNS),
+    [selectedFamily, templateNS],
+  );
   const editionSummary = sku === CUSTOM_SKU
     ? customDisk.trim() || t('Custom')
     : selectedFamily
@@ -438,6 +431,13 @@ const WindowsBuilderPageInner: FC = () => {
       const up = await builderHealth();
       setBuilderUp(up);
       if (!up) return;
+      if (!builderCfgLoaded.current) {
+        const cfg = await builderConfig();
+        if (cfg) {
+          builderCfgLoaded.current = true;
+          setBuilderCfg(cfg);
+        }
+      }
       const next = await listBuilds();
       setBuilds(next);
     } catch (err) {
@@ -476,6 +476,33 @@ const WindowsBuilderPageInner: FC = () => {
     [builds],
   );
 
+  // Starting or cancelling a build needs create DataVolumes in the build's golden
+  // namespace (the builder checks that and more, as the user): the configured one,
+  // or the one a build's record names. Unknown until checked; a failed review
+  // leaves the buttons enabled and the builder answers.
+  const [writable, setWritable] = useState<Record<string, boolean>>({});
+  const accessNamespaces = useMemo(
+    () => Array.from(new Set([goldenNS, ...builds.map((b) => b.goldenNamespace)].filter(Boolean))).sort().join(','),
+    [goldenNS, builds],
+  );
+  useEffect(() => {
+    let live = true;
+    accessNamespaces
+      .split(',')
+      .filter(Boolean)
+      .forEach((ns) => {
+        const set = (ok: boolean) => live && setWritable((w) => (w[ns] === ok ? w : { ...w, [ns]: ok }));
+        checkAccess({ group: DataVolumeModel.apiGroup, resource: DataVolumeModel.plural, verb: 'create', namespace: ns })
+          .then((r) => set(Boolean(r.status?.allowed)))
+          .catch(() => set(true));
+      });
+    return () => {
+      live = false;
+    };
+  }, [accessNamespaces]);
+  const deniedIn = (ns?: string): boolean => Boolean(ns) && writable[ns as string] === false;
+  const noBuildRights = deniedIn(goldenNS);
+
   const onSku = (next: string) => {
     setSku(next);
     setXmlTouched(false);
@@ -502,8 +529,10 @@ const WindowsBuilderPageInner: FC = () => {
     setSaving(true);
     setStatus(null);
     try {
+      // No namespaces for a custom Template or the golden disk: the builder writes
+      // them to its configured namespaces (the only ones its RBAC allows).
       let templateName = '';
-      let templateNamespace = selectedFamily?.templates[0]?.metadata.namespace || TEMPLATE_NAMESPACE;
+      let templateNamespace: string | undefined;
       let customTpl = false;
       if (templateAction === 'existing' && templateRef) {
         const slash = templateRef.indexOf('/');
@@ -520,7 +549,6 @@ const WindowsBuilderPageInner: FC = () => {
         storageClassName: storageClass || undefined,
         diskSize,
         isoSize: '12Gi',
-        goldenNamespace: selectedFamily?.goldenNamespace || GOLDEN_IMAGE_NAMESPACE,
         customTemplate: customTpl,
         templateName: templateName || undefined,
         templateNamespace,
@@ -555,12 +583,13 @@ const WindowsBuilderPageInner: FC = () => {
   ]);
 
   const dvErr = dvGoldenErr || dvWorkErr;
-  const dvForbidden = isForbiddenError(dvErr);
+  // The namespace whose DataVolume list was refused, and any other load error.
+  const dvForbiddenNS = isForbiddenError(dvGoldenErr) ? goldenNS : isForbiddenError(dvWorkErr) ? PLUGIN_NAMESPACE : '';
+  const dvOtherErr = [dvGoldenErr, dvWorkErr].find((e) => e && !isForbiddenError(e) && !isMissingCrdError(e));
   const dvMissingCrd = isMissingCrdError(dvErr);
   const cdiMissing = (!modelsInFlight && !hasDv) || dvMissingCrd;
-  const tplForbidden = isForbiddenError(templatesErr);
   const existing = goldenDVs.some(
-    (d) => d.metadata.name === diskName && d.metadata.namespace === (selectedFamily?.goldenNamespace || GOLDEN_IMAGE_NAMESPACE),
+    (d) => d.metadata.name === diskName && d.metadata.namespace === goldenNS,
   );
   const buildByDisk = useMemo(() => {
     const m = new Map<string, BuildRecord>();
@@ -568,9 +597,11 @@ const WindowsBuilderPageInner: FC = () => {
     return m;
   }, [builds]);
 
-  const dvLoading = modelsInFlight || (hasDv && !dvGoldenLoaded && !dvWorkLoaded && !dvErr);
-  const canStart = !saving && !cdiMissing && isoReady && isValidDiskName(diskName);
-  const tplLoading = hasTpl && !templatesLoaded && !templatesErr;
+  // Waiting for the builder's namespaces (not when it's unreachable: then nothing loads).
+  const cfgPending = !builderCfg && builderUp !== false;
+  const dvLoading = modelsInFlight || cfgPending || (hasDv && !dvGoldenLoaded && !dvWorkLoaded && !dvErr);
+  const canStart = !saving && !cdiMissing && !noBuildRights && isoReady && isValidDiskName(diskName);
+  const tplLoading = cfgPending || (hasTpl && !templatesLoaded && !templatesErr);
   const templateSummary =
     templateAction === 'none'
       ? t('DataVolume only')
@@ -617,14 +648,25 @@ const WindowsBuilderPageInner: FC = () => {
               <Alert variant="warning" isInline title={t('Templates API is not available. You can still enter a custom template name.')} />
             </StackItem>
           ) : null}
-          {dvErr && !dvMissingCrd ? (
+          {noBuildRights ? (
+            <StackItem>
+              <Alert variant="info" isInline isPlain title={t('Building Windows images needs admin rights.')} />
+            </StackItem>
+          ) : null}
+          {dvForbiddenNS && !noBuildRights ? (
             <StackItem>
               <Alert
-                variant="danger"
+                variant="info"
                 isInline
-                title={dvForbidden || tplForbidden ? t('You do not have permission to list DataVolumes or Templates.') : t('Could not load DataVolumes.')}
-              >
-                {getK8sErrorMessage(dvErr)}
+                isPlain
+                title={t('You can\'t list DataVolumes in {{namespace}}; build progress may be incomplete.', { namespace: dvForbiddenNS })}
+              />
+            </StackItem>
+          ) : null}
+          {dvOtherErr ? (
+            <StackItem>
+              <Alert variant="danger" isInline title={t('Could not load DataVolumes.')}>
+                {getK8sErrorMessage(dvOtherErr)}
               </Alert>
             </StackItem>
           ) : null}
@@ -936,7 +978,14 @@ const WindowsBuilderPageInner: FC = () => {
                       isDisabled={familyTemplates.length === 0 || !templatesLoaded}
                     >
                       {familyTemplates.length === 0 ? (
-                        <FormSelectOption value="" label={t('No Windows Templates found for this family.')} />
+                        <FormSelectOption
+                          value=""
+                          label={
+                            builderCfg
+                              ? t('No Windows Templates for this family in {{namespace}}.', { namespace: builderCfg.templateNamespace })
+                              : t('Waiting for the builder…')
+                          }
+                        />
                       ) : (
                         familyTemplates.map((tpl) => {
                           const val = templateRefOf(tpl);
@@ -948,6 +997,9 @@ const WindowsBuilderPageInner: FC = () => {
                       <HelperText>
                         <HelperTextItem>
                           {t('Stock templates already clone this DataSource name. Updating sets DATA_SOURCE_NAME to this DataVolume.')}
+                          {builderCfg
+                            ? ` ${t('Only Templates in {{namespace}} are listed: the builder can update Templates only there.', { namespace: builderCfg.templateNamespace })}`
+                            : ''}
                         </HelperTextItem>
                       </HelperText>
                     </FormHelperText>
@@ -963,7 +1015,11 @@ const WindowsBuilderPageInner: FC = () => {
                     />
                     <FormHelperText>
                       <HelperText>
-                        <HelperTextItem>{t('Created in the openshift namespace unless you select an existing Template.')}</HelperTextItem>
+                        <HelperTextItem>
+                          {templateNS
+                            ? t('Created in the {{namespace}} namespace.', { namespace: templateNS })
+                            : t('Waiting for the builder…')}
+                        </HelperTextItem>
                       </HelperText>
                     </FormHelperText>
                   </FormGroup>
@@ -1045,6 +1101,13 @@ const WindowsBuilderPageInner: FC = () => {
                     {t('Start build')}
                   </Button>
                 </ActionGroup>
+                {noBuildRights ? (
+                  <HelperText>
+                    <HelperTextItem>
+                      {t('You need permission to create DataVolumes in {{namespace}} to start a build.', { namespace: goldenNS })}
+                    </HelperTextItem>
+                  </HelperText>
+                ) : null}
               </WizardSection>
             </Form>
           </StackItem>
@@ -1090,6 +1153,16 @@ const WindowsBuilderPageInner: FC = () => {
                                 {t('Keep running')}
                               </Button>
                             </span>
+                          ) : deniedIn(b.goldenNamespace || goldenNS) ? (
+                            <Tooltip
+                              content={t('You need permission to create DataVolumes in {{namespace}} to cancel this build.', {
+                                namespace: b.goldenNamespace || goldenNS,
+                              })}
+                            >
+                              <Button variant="secondary" size="sm" isAriaDisabled>
+                                {t('Cancel')}
+                              </Button>
+                            </Tooltip>
                           ) : (
                             <Button variant="secondary" size="sm" onClick={() => setCancelConfirm(b.diskName)}>
                               {t('Cancel')}

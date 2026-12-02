@@ -23,6 +23,15 @@ type Manager struct {
 	cancelled map[string]bool
 	// finishing: cloning the golden disk / updating the template; too late to cancel.
 	finishing map[string]bool
+	// stopCh is closed by Cancel so the build's waits wake at once; it exists while
+	// running[disk] (begin).
+	stopCh map[string]chan struct{}
+	// cancelling: a Cancel call is still deleting the build's objects and recording
+	// Cancelled. Start waits for it, so neither can touch the next build of the disk.
+	cancelling map[string]bool
+
+	// Caller authorization (authz.go). access is nil only in tests that don't need it.
+	access accessChecker
 }
 
 func NewManager(k8s *K8sClient, workNS, goldenNS, templateNS string) *Manager {
@@ -35,6 +44,8 @@ func NewManager(k8s *K8sClient, workNS, goldenNS, templateNS string) *Manager {
 		running:           map[string]bool{},
 		cancelled:         map[string]bool{},
 		finishing:         map[string]bool{},
+		stopCh:            map[string]chan struct{}{},
+		cancelling:        map[string]bool{},
 	}
 	m.loadFromCluster()
 	return m
@@ -61,6 +72,18 @@ func (m *Manager) Start(req StartBuildRequest) (*BuildRecord, error) {
 	}
 	if !strings.HasPrefix(req.ISOURL, "http://") && !strings.HasPrefix(req.ISOURL, "https://") {
 		return nil, fmt.Errorf("isoURL must be http or https")
+	}
+	// The permission checks ran against these exact values (authz.go resolveTarget;
+	// empty means the default), and the builder's Roles only cover the configured
+	// namespaces: refuse anything else rather than fail hours later.
+	if msg := m.targetError(req); msg != "" {
+		return nil, fmt.Errorf("%s", msg)
+	}
+	if req.TemplateName == "" {
+		req.TemplateNamespace = "" // no Template is written; record the default
+	}
+	if req.TemplateName != "" && !validObjectName(req.TemplateName) {
+		return nil, fmt.Errorf("templateName must be a valid object name")
 	}
 	if strings.TrimSpace(req.Autounattend) == "" {
 		return nil, fmt.Errorf("autounattend XML is required")
@@ -94,12 +117,11 @@ func (m *Manager) Start(req StartBuildRequest) (*BuildRecord, error) {
 		req.TemplateNamespace = m.defaultTemplateNS
 	}
 
-	m.mu.Lock()
-	if m.running[req.DiskName] {
-		m.mu.Unlock()
-		return nil, fmt.Errorf("a build for %s is already running", req.DiskName)
+	if err := m.waitUntilFree(req.DiskName); err != nil {
+		return nil, err
 	}
-	m.running[req.DiskName] = true
+	// waitUntilFree returns with m.mu held.
+	m.begin(req.DiskName)
 	rec := &BuildRecord{
 		DiskName:          req.DiskName,
 		Status:            StatusPending,
@@ -116,12 +138,78 @@ func (m *Manager) Start(req StartBuildRequest) (*BuildRecord, error) {
 		UpdatedAt:         nowRFC3339(),
 	}
 	m.builds[req.DiskName] = rec
+	// The build's goroutine updates rec under m.mu: use a copy from here on.
+	cp := *rec
+	rec = &cp
 	m.mu.Unlock()
 
-	logf("start build disk=%s iso=%s goldenNS=%s template=%s/%s virtio=%s", rec.DiskName, rec.ISOHostPath, rec.GoldenNamespace, rec.TemplateNamespace, rec.TemplateName, rec.VirtioImage)
+	tmpl := "none"
+	if rec.TemplateName != "" {
+		tmpl = rec.TemplateNamespace + "/" + rec.TemplateName
+	}
+	logf("start build disk=%s iso=%s goldenNS=%s template=%s virtio=%s", rec.DiskName, rec.ISOHostPath, rec.GoldenNamespace, tmpl, rec.VirtioImage)
 	m.persist(rec)
 	go m.run(req)
 	return rec, nil
+}
+
+// startConflict: Start refused because a build of the disk is still running
+// (the handler answers 409; other Start errors are invalid requests, 400).
+type startConflict string
+
+func (e startConflict) Error() string { return string(e) }
+
+// cancelledStopWait is how long Start waits for a cancelled build of the same disk
+// to finish stopping (a variable so tests don't wait).
+var cancelledStopWait = 15 * time.Second
+
+// waitUntilFree returns, with m.mu held, once no build of disk is running and no
+// Cancel of it is still at work. A cancelled build that is still stopping (its
+// cleanup takes moments) is waited for, up to cancelledStopWait; a build that is
+// really running is refused at once.
+func (m *Manager) waitUntilFree(disk string) error {
+	deadline := time.Now().Add(cancelledStopWait)
+	for {
+		m.mu.Lock()
+		if !m.running[disk] && !m.cancelling[disk] {
+			return nil
+		}
+		stopping := m.cancelled[disk] || m.cancelling[disk]
+		m.mu.Unlock()
+		switch {
+		case !stopping:
+			return startConflict(fmt.Sprintf("a build for %s is already running", disk))
+		case time.Now().After(deadline):
+			return startConflict(fmt.Sprintf("the cancelled build of %s is still stopping; try again in a few seconds", disk))
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// begin marks disk's build running (m.mu held) and creates its stop channel.
+func (m *Manager) begin(disk string) {
+	m.running[disk] = true
+	m.stopCh[disk] = make(chan struct{})
+}
+
+// pause sleeps for d in one of disk's build waits, waking at once when the build
+// is cancelled, and reports whether it was.
+func (m *Manager) pause(disk string, d time.Duration) bool {
+	m.mu.Lock()
+	ch := m.stopCh[disk] // nil (never ready) for a build not started by begin
+	m.mu.Unlock()
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ch:
+	case <-t.C:
+	}
+	return m.stopped(disk)
+}
+
+// sleeper is disk's pause for wait loops outside the Manager (waitPhaseUntil).
+func (m *Manager) sleeper(disk string) sleeper {
+	return func(d time.Duration) bool { return m.pause(disk, d) }
 }
 
 func (m *Manager) set(disk string, st BuildStatus, msg string) {
@@ -151,6 +239,7 @@ func (m *Manager) done(disk string) {
 	delete(m.running, disk)
 	delete(m.cancelled, disk)
 	delete(m.finishing, disk)
+	delete(m.stopCh, disk)
 }
 
 func (m *Manager) stopped(disk string) bool {
@@ -177,23 +266,90 @@ func (m *Manager) Cancel(disk string) (*BuildRecord, error) {
 		m.mu.Unlock()
 		return nil, errFinishing
 	}
+	rec := m.builds[disk]
+	if rec == nil {
+		rec = &BuildRecord{DiskName: disk}
+		m.builds[disk] = rec
+	}
+	if m.cancelled[disk] {
+		// Already being cancelled: the first Cancel does the work. A second one
+		// mustn't, or its deletes and Cancelled record could outlast the first
+		// and hit the next build of the disk.
+		cp := *rec
+		m.mu.Unlock()
+		return &cp, nil
+	}
+	if ch := m.stopCh[disk]; ch != nil {
+		close(ch) // wakes the build's waits
+	}
 	m.cancelled[disk] = true
+	// Until this Cancel is done, Start waits (waitUntilFree): the deletes below and
+	// the Cancelled record can't hit a new build of the disk, and m.builds[disk]
+	// stays this build's record.
+	m.cancelling[disk] = true
 	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		delete(m.cancelling, disk)
+		m.mu.Unlock()
+	}()
 	logf("cancelling build %s", disk)
 
-	installName := "wb-install-" + disk
-	isoName := "wb-iso-" + disk
-	_ = m.k8s.Delete(fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/%s", m.workNS, installName))
-	_ = m.k8s.Delete(fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachineinstances/%s", m.workNS, installName))
-	_ = m.k8s.Delete(m.dvPath(m.workNS, installName))
-	if iso, code, err := m.k8s.Get(m.dvPath(m.workNS, isoName)); err == nil && code != http.StatusNotFound && !dvSucceeded(iso) {
-		_ = m.k8s.Delete(m.dvPath(m.workNS, isoName))
-	}
+	m.removeBuildObjects(disk)
 	m.set(disk, StatusCancelled, "Cancelled; install VM and unfinished disks removed")
 	m.mu.Lock()
-	rec := *m.builds[disk]
+	cp := *rec
 	m.mu.Unlock()
-	return &rec, nil
+	return &cp, nil
+}
+
+// removeBuildObjects deletes what a build leaves in the work namespace when it
+// succeeds or is cancelled: the install VM, the Autounattend Secret (and the
+// ConfigMap earlier builder versions kept it in), the install disk, the ISO patch
+// Job, and an ISO import that didn't finish. A finished ISO import is kept: the
+// next build of this disk reuses it when the ISO URL is the same (no new download,
+// and it still works after a time-limited download link expired). A failed build keeps
+// everything for inspection; the next build of the same disk replaces it (see
+// README, "Cleanup").
+//
+// Deletes are best effort; the install disk's PVC is deleted by name as well, in
+// case CDI already garbage-collected its DataVolume.
+func (m *Manager) removeBuildObjects(disk string) {
+	installName := "wb-install-" + disk
+	isoName := "wb-iso-" + disk
+	paths := []string{
+		fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/%s", m.workNS, installName),
+		fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachineinstances/%s", m.workNS, installName),
+		m.sysprepSecretPath(disk),
+		m.legacySysprepCMPath(disk),
+		m.dvPath(m.workNS, installName),
+		m.pvcPath(installName),
+	}
+	if iso, code, err := m.k8s.Get(m.dvPath(m.workNS, isoName)); err == nil && code != http.StatusNotFound && !dvSucceeded(iso) {
+		paths = append(paths, m.dvPath(m.workNS, isoName), m.pvcPath(isoName))
+	}
+	m.deletePatchJob(isoName)
+	for _, p := range paths {
+		if err := m.k8s.Delete(p); err != nil {
+			logf("cleanup for %s: %v", disk, err)
+		}
+	}
+}
+
+func (m *Manager) pvcPath(name string) string {
+	return fmt.Sprintf("/api/v1/namespaces/%s/persistentvolumeclaims/%s", m.workNS, name)
+}
+
+const sysprepPrefix = "wb-sysprep-"
+
+func (m *Manager) sysprepSecretPath(disk string) string {
+	return fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s%s", m.workNS, sysprepPrefix, disk)
+}
+
+// legacySysprepCMPath: earlier builder versions kept the Autounattend in this
+// ConfigMap and never deleted it.
+func (m *Manager) legacySysprepCMPath(disk string) string {
+	return fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s%s", m.workNS, sysprepPrefix, disk)
 }
 
 func (m *Manager) persist(rec *BuildRecord) {
@@ -257,8 +413,13 @@ func (m *Manager) loadFromCluster() {
 		return
 	}
 	items, _ := obj["items"].([]interface{})
+	var legacySysprep []string
 	for _, raw := range items {
 		cm, _ := raw.(map[string]interface{})
+		if name := nestedString(cm, "metadata", "name"); strings.HasPrefix(name, sysprepPrefix) {
+			legacySysprep = append(legacySysprep, strings.TrimPrefix(name, sysprepPrefix))
+			continue
+		}
 		data := nestedMap(cm, "data")
 		if data == nil {
 			continue
@@ -281,11 +442,27 @@ func (m *Manager) loadFromCluster() {
 			rec.UpdatedAt = nowRFC3339()
 		}
 		r := rec
+		// Builds resumed earlier in this loop already read these maps under m.mu.
+		m.mu.Lock()
 		m.builds[rec.DiskName] = &r
+		if resumable {
+			m.begin(rec.DiskName)
+		}
+		m.mu.Unlock()
 		m.persist(&r)
 		if resumable {
-			m.running[rec.DiskName] = true
 			go m.resume(r)
+		}
+	}
+	// Earlier builder versions left the Autounattend in a ConfigMap forever. Delete
+	// one only when the disk's install VM is certainly gone (a clean 404): the VM
+	// may still mount it, and removeBuildObjects deletes it when that build ends.
+	for _, disk := range legacySysprep {
+		if _, code, err := m.k8s.Get(m.installVMPath(disk)); err != nil || code != http.StatusNotFound {
+			continue
+		}
+		if err := m.k8s.Delete(m.legacySysprepCMPath(disk)); err != nil {
+			logf("delete old Autounattend ConfigMap for %s: %v", disk, err)
 		}
 	}
 }
@@ -300,42 +477,48 @@ func (m *Manager) run(req StartBuildRequest) {
 	disk := req.DiskName
 	isoName := "wb-iso-" + disk
 	installName := "wb-install-" + disk
-	sysprepName := "wb-sysprep-" + disk
+	sysprepName := sysprepPrefix + disk
+	// A cancel can land while a step is still creating objects: clean up again
+	// once this goroutine has stopped.
+	defer m.cleanupIfCancelled(disk)
 
 	m.set(disk, StatusPending, "Preflight cleanup")
 	m.preflightCleanup(disk)
+	if m.stopped(disk) {
+		return
+	}
 
-	m.set(disk, StatusPending, "Creating Autounattend ConfigMap")
-	if err := m.ensureSysprepCM(sysprepName, req.Autounattend); err != nil {
+	m.set(disk, StatusPending, "Storing the Autounattend in a Secret")
+	if err := m.ensureSysprepSecret(sysprepName, req.Autounattend); err != nil {
 		m.set(disk, StatusError, err.Error())
 		return
 	}
 
 	m.set(disk, StatusPending, "Importing Windows ISO")
-	if err := m.ensureHTTPDataVolume(isoName, req.ISOURL, req.ISOSize, req.StorageClassName); err != nil {
+	stop := m.sleeper(disk)
+	if err := m.ensureHTTPDataVolume(isoName, req.ISOURL, req.ISOSize, req.StorageClassName, stop); err != nil {
 		m.set(disk, StatusError, err.Error())
 		return
 	}
-	stop := func() bool { return m.stopped(disk) }
 	if _, err := waitPhaseUntil(m.k8s, m.dvPath(m.workNS, isoName), "Succeeded", 2*time.Hour, []string{"Failed"}, stop); err != nil {
 		m.set(disk, StatusError, "ISO DataVolume: "+err.Error())
 		return
 	}
 
 	m.set(disk, StatusPending, "Releasing install VM so the ISO can be patched")
-	if err := m.deleteInstallVM(installName); err != nil {
+	if err := m.deleteInstallVM(installName, stop); err != nil {
 		m.set(disk, StatusError, err.Error())
 		return
 	}
 
 	m.set(disk, StatusPending, "Patching ISO for unattended EFI boot (no Press any key)")
-	if err := m.patchISOForUnattendedEFI(isoName); err != nil {
+	if err := m.patchISOForUnattendedEFI(isoName, stop); err != nil {
 		m.set(disk, StatusError, "ISO El Torito patch: "+err.Error())
 		return
 	}
 
 	m.set(disk, StatusPending, "Creating blank install disk")
-	if err := m.ensureBlankDataVolume(installName, req.DiskSize, req.StorageClassName); err != nil {
+	if err := m.ensureBlankDataVolume(installName, req.DiskSize, req.StorageClassName, stop); err != nil {
 		m.set(disk, StatusError, err.Error())
 		return
 	}
@@ -373,12 +556,13 @@ func (m *Manager) run(req StartBuildRequest) {
 	if m.stopped(disk) {
 		return
 	}
-	m.finishBuild(req)
+	m.finishBuild(req, "")
 }
 
 // finishBuild runs after the install VM shut down sealed: clone the golden
-// disk, point the DataSource at it, update the Template.
-func (m *Manager) finishBuild(req StartBuildRequest) {
+// disk, point the DataSource at it, update the Template. note is added to the
+// Ready message.
+func (m *Manager) finishBuild(req StartBuildRequest, note string) {
 	disk := req.DiskName
 	m.mu.Lock()
 	if m.cancelled[disk] {
@@ -392,7 +576,7 @@ func (m *Manager) finishBuild(req StartBuildRequest) {
 	_ = m.k8s.Delete(fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/%s", m.workNS, installName))
 
 	goldenPath := m.dvPath(req.GoldenNamespace, disk)
-	existing, code, err := m.k8s.Get(goldenPath)
+	existing, code, err := m.k8s.getRetrying(goldenPath)
 	if err != nil {
 		m.set(disk, StatusError, err.Error())
 		return
@@ -434,7 +618,24 @@ func (m *Manager) finishBuild(req StartBuildRequest) {
 		}
 	}
 
-	m.set(disk, StatusReady, "DataVolume "+disk+" Succeeded")
+	// Ready first: a builder restart during the cleanup below must not turn a
+	// finished build into an Error. Cancel stays refused (finishing) until the
+	// goroutine ends.
+	msg := "DataVolume " + disk + " Succeeded"
+	if note != "" {
+		msg += "; " + note
+	}
+	m.set(disk, StatusReady, msg)
+	// The golden disk is an independent clone now: the Autounattend Secret and the
+	// install disk are no longer needed.
+	m.removeBuildObjects(disk)
+}
+
+// cleanupIfCancelled runs when a build's goroutine ends (deferred before done).
+func (m *Manager) cleanupIfCancelled(disk string) {
+	if m.stopped(disk) {
+		m.removeBuildObjects(disk)
+	}
 }
 
 // canResume: builds whose install VM was already created (Installing, or
@@ -444,8 +645,12 @@ func canResume(st BuildStatus) bool {
 	return st == StatusInstalling || st == StatusSysprep
 }
 
+func (m *Manager) installVMPath(disk string) string {
+	return fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/wb-install-%s", m.workNS, disk)
+}
+
 func (m *Manager) installVMExists(disk string) bool {
-	_, code, err := m.k8s.Get(fmt.Sprintf("/apis/kubevirt.io/v1/namespaces/%s/virtualmachines/wb-install-%s", m.workNS, disk))
+	_, code, err := m.k8s.Get(m.installVMPath(disk))
 	return err == nil && code == http.StatusOK
 }
 
@@ -454,6 +659,7 @@ func (m *Manager) installVMExists(disk string) bool {
 // for the sysprep shutdown, then clone and update the template as usual.
 func (m *Manager) resume(rec BuildRecord) {
 	defer m.done(rec.DiskName)
+	defer m.cleanupIfCancelled(rec.DiskName)
 	installName := "wb-install-" + rec.DiskName
 	req := StartBuildRequest{
 		DiskName:          rec.DiskName,
@@ -480,6 +686,16 @@ func (m *Manager) resume(rec BuildRecord) {
 		m.set(rec.DiskName, StatusError, "Builder restarted and could not read the install disk size. Re-run Start build.")
 		return
 	}
+	// A build started by an earlier builder version may name a Template outside
+	// the template namespace, where this builder has no RBAC. Finish the golden
+	// disk and DataSource, and say the Template was left alone, rather than fail
+	// after the golden disk was already replaced.
+	note := ""
+	if req.TemplateName != "" && req.TemplateNamespace != "" && req.TemplateNamespace != m.defaultTemplateNS {
+		note = fmt.Sprintf("Template %s/%s not updated: the builder only updates Templates in %s", req.TemplateNamespace, req.TemplateName, m.defaultTemplateNS)
+		logf("resume %s: %s", rec.DiskName, note)
+		req.TemplateName = ""
+	}
 	logf("resuming build %s after builder restart", rec.DiskName)
 	if err := m.waitVMI(installName, parseK8sTime(rec.VMCreatedAt)); err != nil {
 		m.set(rec.DiskName, StatusError, err.Error())
@@ -488,13 +704,15 @@ func (m *Manager) resume(rec BuildRecord) {
 	if m.stopped(rec.DiskName) {
 		return
 	}
-	m.finishBuild(req)
+	m.finishBuild(req, note)
 }
 
-// preflightCleanup removes leftover VMs, VMIs, and virt-launcher pods from a
-// prior build of the same edition. Without this, waitVMI can observe a stale
-// stopped VMI from a previous run in the same instant the new VM is created and
-// mistake it for the current build shutting down (the 1.0.12 race condition).
+// preflightCleanup removes a leftover VM and VMI from a prior build of the same
+// edition and waits until both are gone. Without this, waitVMI can observe a
+// stale stopped VMI from a previous run in the same instant the new VM is created
+// and mistake it for the current build shutting down (the 1.0.12 race
+// condition). KubeVirt removes the VMI's virt-launcher pod itself; the builder
+// doesn't delete pods (it has no RBAC for that).
 func (m *Manager) preflightCleanup(disk string) {
 	installName := "wb-install-" + disk
 	logf("preflight cleanup for %s", installName)
@@ -504,19 +722,8 @@ func (m *Manager) preflightCleanup(disk string) {
 
 	_ = m.k8s.Delete(vmPath)
 	_ = m.k8s.Delete(vmiPath)
-
-	sel := url.QueryEscape("kubevirt.io/domain=" + installName)
-	podsObj, _, _ := m.k8s.Get(fmt.Sprintf("/api/v1/namespaces/%s/pods?labelSelector=%s", m.workNS, sel))
-	if podsObj != nil {
-		items, _ := podsObj["items"].([]interface{})
-		for _, raw := range items {
-			pod, _ := raw.(map[string]interface{})
-			podName := nestedString(pod, "metadata", "name")
-			if podName != "" {
-				_ = m.k8s.Delete(fmt.Sprintf("/api/v1/namespaces/%s/pods/%s", m.workNS, podName))
-			}
-		}
-	}
+	// A failed build's ISO patch Job still holds the ISO, which this build may replace.
+	m.deletePatchJob("wb-iso-" + disk)
 
 	cmPath := fmt.Sprintf("/api/v1/namespaces/%s/configmaps/wb-build-%s", m.workNS, disk)
 	cmObj, cmCode, _ := m.k8s.Get(cmPath)
@@ -535,7 +742,9 @@ func (m *Manager) preflightCleanup(disk string) {
 		if vmCode == http.StatusNotFound && vmiCode == http.StatusNotFound {
 			return
 		}
-		time.Sleep(3 * time.Second)
+		if m.pause(disk, 3*time.Second) {
+			return
+		}
 	}
 	logf("preflight cleanup: timed out waiting for stale resources for %s", installName)
 }
@@ -586,13 +795,13 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 		if m.stopped(disk) {
 			return errCancelled
 		}
-		obj, code, err := m.k8s.Get(vmiPath)
+		obj, code, err := m.k8s.getRetrying(vmiPath)
 		if err != nil {
 			return err
 		}
 		if code == http.StatusNotFound {
 			st.notFoundN++
-			vm, vmCode, vmErr := m.k8s.Get(vmPath)
+			vm, vmCode, vmErr := m.k8s.getRetrying(vmPath)
 			if vmErr != nil {
 				return vmErr
 			}
@@ -602,7 +811,9 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 				vmCreated := parseK8sTime(nestedString(vm, "metadata", "creationTimestamp"))
 				if !vmCreated.IsZero() && vmCreated.Before(vmCreatedAfter) {
 					logf("ignoring stale VM %s (created %s, build started %s)", name, vmCreated.Format(time.RFC3339), vmCreatedAfter.Format(time.RFC3339))
-					time.Sleep(5 * time.Second)
+					if m.pause(disk, 5*time.Second) {
+						return errCancelled
+					}
 					continue
 				}
 			}
@@ -629,7 +840,9 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 			case waitMissing:
 				return fmt.Errorf("install VM %s was deleted before Windows shut down; the disk is not sealed, so nothing was cloned. Re-run Start build", name)
 			}
-			time.Sleep(8 * time.Second)
+			if m.pause(disk, 8*time.Second) {
+				return errCancelled
+			}
 			continue
 		}
 		st.notFoundN = 0
@@ -638,7 +851,9 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 		vmiCreated := parseK8sTime(nestedString(obj, "metadata", "creationTimestamp"))
 		if !vmCreatedAfter.IsZero() && !vmiCreated.IsZero() && vmiCreated.Before(vmCreatedAfter) {
 			logf("ignoring stale VMI %s (created %s, build started %s)", name, vmiCreated.Format(time.RFC3339), vmCreatedAfter.Format(time.RFC3339))
-			time.Sleep(5 * time.Second)
+			if m.pause(disk, 5*time.Second) {
+				return errCancelled
+			}
 			continue
 		}
 
@@ -649,7 +864,9 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 		case "Succeeded":
 			if !st.sawRunning {
 				logf("ignoring VMI %s Succeeded before seeing Running (likely stale cached event)", name)
-				time.Sleep(5 * time.Second)
+				if m.pause(disk, 5*time.Second) {
+					return errCancelled
+				}
 				continue
 			}
 			st.sawSucceeded = true
@@ -684,7 +901,9 @@ func (m *Manager) waitVMI(name string, vmCreatedAfter time.Time) error {
 				}
 			}
 		}
-		time.Sleep(15 * time.Second)
+		if m.pause(disk, 15*time.Second) {
+			return errCancelled
+		}
 	}
 	return fmt.Errorf("timeout waiting for VMI Succeeded (last %s)", last)
 }
@@ -931,18 +1150,18 @@ func (m *Manager) dvPath(ns, name string) string {
 	return fmt.Sprintf("/apis/cdi.kubevirt.io/v1beta1/namespaces/%s/datavolumes/%s", ns, name)
 }
 
-func (m *Manager) ensureSysprepCM(name, xml string) error {
-	path := fmt.Sprintf("/api/v1/namespaces/%s/configmaps/%s", m.workNS, name)
-	_, code, err := m.k8s.Get(path)
-	if err != nil {
+// ensureSysprepSecret stores the answer files in a Secret, replacing an earlier
+// one: the Autounattend can hold passwords. The install VM mounts it as a CD
+// (KubeVirt secret volume), and removeBuildObjects deletes it when the build
+// succeeds or is cancelled. The builder never reads Secrets back.
+func (m *Manager) ensureSysprepSecret(name, xml string) error {
+	if err := m.k8s.Delete(fmt.Sprintf("/api/v1/namespaces/%s/secrets/%s", m.workNS, name)); err != nil {
 		return err
 	}
-	if code != http.StatusNotFound {
-		_ = m.k8s.Delete(path)
-	}
-	cm := map[string]interface{}{
+	secret := map[string]interface{}{
 		"apiVersion": "v1",
-		"kind":       "ConfigMap",
+		"kind":       "Secret",
+		"type":       "Opaque",
 		"metadata": map[string]interface{}{
 			"name":      name,
 			"namespace": m.workNS,
@@ -950,9 +1169,9 @@ func (m *Manager) ensureSysprepCM(name, xml string) error {
 				"app.kubernetes.io/part-of": "oct-windows-builder",
 			},
 		},
-		"data": sysprepAnswerFiles(xml),
+		"stringData": sysprepAnswerFiles(xml),
 	}
-	_, err = m.k8s.Create(fmt.Sprintf("/api/v1/namespaces/%s/configmaps", m.workNS), cm)
+	_, err := m.k8s.Create(fmt.Sprintf("/api/v1/namespaces/%s/secrets", m.workNS), secret)
 	return err
 }
 
@@ -1062,7 +1281,10 @@ func storageSpec(size, storageClass string) map[string]interface{} {
 	return st
 }
 
-func (m *Manager) recreateDV(ns, name string, spec map[string]interface{}) error {
+// recreateDV deletes the DataVolume if it exists, waits for it to go (stopping
+// with errCancelled when s says the build was cancelled; nil: never), then
+// creates it.
+func (m *Manager) recreateDV(ns, name string, spec map[string]interface{}, s sleeper) error {
 	path := m.dvPath(ns, name)
 	_, code, err := m.k8s.Get(path)
 	if err != nil {
@@ -1077,7 +1299,9 @@ func (m *Manager) recreateDV(ns, name string, spec map[string]interface{}) error
 			if c == http.StatusNotFound {
 				break
 			}
-			time.Sleep(2 * time.Second)
+			if s.sleep(2 * time.Second) {
+				return errCancelled
+			}
 		}
 	}
 	dv := map[string]interface{}{
@@ -1099,7 +1323,7 @@ func (m *Manager) recreateDV(ns, name string, spec map[string]interface{}) error
 	return err
 }
 
-func (m *Manager) ensureHTTPDataVolume(name, isoURL, size, sc string) error {
+func (m *Manager) ensureHTTPDataVolume(name, isoURL, size, sc string, s sleeper) error {
 	path := m.dvPath(m.workNS, name)
 	existing, code, err := m.k8s.Get(path)
 	if err != nil {
@@ -1114,17 +1338,17 @@ func (m *Manager) ensureHTTPDataVolume(name, isoURL, size, sc string) error {
 			"http": map[string]interface{}{"url": isoURL},
 		},
 		"storage": storageSpec(size, sc),
-	})
+	}, s)
 }
 
 // ensureBlankDataVolume always recreates the install disk. A disk left by an
 // earlier build is not blank: it holds that build's sealed Windows, and as
 // bootOrder 1 it boots instead of Setup on the ISO.
-func (m *Manager) ensureBlankDataVolume(name, size, sc string) error {
+func (m *Manager) ensureBlankDataVolume(name, size, sc string, s sleeper) error {
 	return m.recreateDV(m.workNS, name, map[string]interface{}{
 		"source":  map[string]interface{}{"blank": map[string]interface{}{}},
 		"storage": storageSpec(size, sc),
-	})
+	}, s)
 }
 
 func (m *Manager) ensureCloneDV(ns, name, srcNS, srcName, size, sc string) error {
@@ -1136,7 +1360,7 @@ func (m *Manager) ensureCloneDV(ns, name, srcNS, srcName, size, sc string) error
 			},
 		},
 		"storage": storageSpec(size, sc),
-	})
+	}, nil)
 }
 
 func (m *Manager) ensureInstallVM(vmName, isoName, sysprepName string, req StartBuildRequest) error {
@@ -1174,12 +1398,14 @@ func installVMManifest(ns, vmName, isoName, sysprepName string, req StartBuildRe
 			"containerDisk": map[string]interface{}{"image": req.VirtioImage},
 		})
 	}
-	// GitOps win2k19: Windows ISO, virtio-win containerDisk, then Autounattend
-	// ConfigMap CD. Keep that order so virtio is not the last CD (answer-file
-	// used to land on E: while DriverPaths pointed at E:\viostor).
+	// GitOps win2k19: Windows ISO, virtio-win containerDisk, then the answer-file
+	// CD. Keep that order so virtio is not the last CD (answer-file used to land
+	// on E: while DriverPaths pointed at E:\viostor). The answer files come from a
+	// Secret (the Autounattend can hold passwords); KubeVirt builds the same CD
+	// from a secret volume as from a ConfigMap.
 	volumes = append(volumes, map[string]interface{}{
-		"name":      "sysprep",
-		"configMap": map[string]interface{}{"name": sysprepName},
+		"name":   "sysprep",
+		"secret": map[string]interface{}{"secretName": sysprepName},
 	})
 	if probe {
 		volumes = append(volumes, map[string]interface{}{
@@ -1253,7 +1479,7 @@ func installVMManifest(ns, vmName, isoName, sysprepName string, req StartBuildRe
 // installVMDisks: empty SATA disk bootOrder 1 (firmware skips until Setup
 // writes Boot Manager — required with EFI noprompt; GitOps BIOS used ISO
 // bootOrder 1 instead). ISO CD bootOrder 2. virtio/answer-file CDs are not bootable.
-// Answer file is a ConfigMap CD like GitOps win2k19 (not a floppy).
+// Answer file is a CD like GitOps win2k19 (not a floppy), built from a Secret.
 //
 // probe adds a small VirtIO disk last (see needsVirtioStorageProbe).
 func installVMDisks(virtioImage string, probe bool) []interface{} {
@@ -1459,14 +1685,11 @@ func isSysprepVolume(v map[string]interface{}) bool {
 	if _, ok := v["sysprep"]; ok {
 		return true
 	}
-	cm := nestedMap(v, "configMap")
-	if cm != nil {
-		cmName, _ := cm["name"].(string)
-		if strings.HasPrefix(cmName, "wb-sysprep-") {
-			return true
-		}
+	if cmName, _ := nestedMap(v, "configMap")["name"].(string); strings.HasPrefix(cmName, sysprepPrefix) {
+		return true
 	}
-	return false
+	secretName, _ := nestedMap(v, "secret")["secretName"].(string)
+	return strings.HasPrefix(secretName, sysprepPrefix)
 }
 
 func filterSysprepVolumes(raw interface{}) []interface{} {

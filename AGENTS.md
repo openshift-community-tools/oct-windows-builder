@@ -9,8 +9,8 @@ This repository is the **Windows Builder** ConsolePlugin. It is **not** the OCT 
 | | Value |
 | --- | --- |
 | Plugin ID / ConsolePlugin / `package.json` `consolePlugin.name` | **`oct-windows-builder`** |
-| Image | `quay.io/<org>/oct-windows-builder:1.1.1-ocp4.22` (and `:1.1.1-ocp4.21`; `<semver>-ocp<major.minor>`) |
-| Builder image | `quay.io/<org>/oct-windows-builder-builder:1.1.1-ocp4.22` (and `:1.1.1-ocp4.21`) |
+| Image | `quay.io/<org>/oct-windows-builder:1.2.0-ocp4.22` (and `:1.2.0-ocp4.21`; `<semver>-ocp<major.minor>`) |
+| Builder image | `quay.io/<org>/oct-windows-builder-builder:1.2.0-ocp4.22` (and `:1.2.0-ocp4.21`) |
 | i18n | `plugin__oct-windows-builder` |
 | Route | `/community-tools/compute/windows-builder` |
 | Proxy | `/api/proxy/plugin/oct-windows-builder/windows-builder` |
@@ -18,7 +18,7 @@ This repository is the **Windows Builder** ConsolePlugin. It is **not** the OCT 
 
 Display name is **Windows Builder**. Hub is **Compute** (`category: compute`).
 
-**Current version:** `1.1.1` (package.json / consolePlugin.version).
+**Current version:** `1.2.0` (package.json / consolePlugin.version).
 
 ## Supported Windows editions
 
@@ -48,17 +48,18 @@ Display name is **Windows Builder**. Hub is **Compute** (`category: compute`).
 | --- | --- |
 | Console plugin (`src/`) | Form + status. Kubernetes reads via Console SDK (user token). |
 | Plugin nginx (`Containerfile`, `deploy/`) | Serves webpack `dist/`. ConsolePlugin **oct-windows-builder**. |
-| Builder (`builder/`) | In-cluster Go service. Uses its ServiceAccount for DVs, VMs, PVCs, ConfigMaps, Templates, DataSources. |
+| Builder (`builder/`) | In-cluster Go service. Uses its ServiceAccount (Roles in three namespaces, see Builder RBAC) for DVs, VMs, PVCs, the Autounattend Secret, build-record ConfigMaps, Templates, DataSources. |
 
 Typical flow (see `docs/install-job.md`):
 
 1. DataVolume for the Windows ISO (`source.http.url` the user supplied).
 2. Blank DataVolume for the install disk.
-3. ConfigMap `autounattend.xml` / `Autounattend.xml` (ConfigMap **CD-ROM**, GitOps win2k19 layout). Do not publish `unattend.xml` with the install XML.
+3. Secret `wb-sysprep-<disk>` with `autounattend.xml` / `Autounattend.xml` (answer-file **CD-ROM** from a KubeVirt `secret` volume, GitOps win2k19 layout). A Secret because the Autounattend can hold passwords; never a ConfigMap. Do not publish `unattend.xml` with the install XML.
 4. VM boots ISO + cluster virtio-win containerDisk + Autounattend.
 5. Unattended setup → FirstLogonCommands run **sysprep /generalize /oobe /shutdown /quiet /mode:vm**.
 6. Guest ACPI shutdown **after qemu-guest-agent connected** (FirstLogon installed tools, then sysprep). That is **Ready**. A ~7 minute ACPI with no guest agent is **Error** (unsealed). Clone the disk to DataVolume `win2k19` (etc.) in `openshift-virtualization-os-images`.
 7. Optional Template create/update; DataSource pointing at that PVC.
+8. Ready, then cleanup: delete the Autounattend Secret, install VM and install disk; keep a finished ISO import (see Cleanup).
 
 ### Autounattend.xml generation
 
@@ -85,7 +86,7 @@ With the option on, FirstLogon runs `wb-update.ps1` (embedded in the builder, pu
 
 ### Cancel
 
-`POST /api/v1/builds/{disk}/cancel` (wizard: Builds list, Cancel with confirmation) stops a running build at its next check, deletes the install VM and install disk, and deletes the ISO import unless it finished (kept for the next build). Status `Cancelled` is final: later updates from the build's goroutine are ignored. Refused (409) while the golden disk is being cloned, because the previous golden disk is already replaced then.
+`POST /api/v1/builds/{disk}/cancel` (wizard: Builds list, Cancel with confirmation) stops a running build at once (Cancel closes the build's stop channel, which wakes every wait loop: use `m.pause` / a `sleeper`, never a plain `time.Sleep`, in a build's waits), deletes the install VM, install disk, Autounattend Secret and ISO patch Job `wb-noprompt-<disk>`, and deletes the ISO import unless it finished (kept for the next build). The build's goroutine repeats that cleanup when it stops, for objects a step created after the cancel. Status `Cancelled` is final: later updates from the build's goroutine are ignored. Refused (409) while the golden disk is being cloned, because the previous golden disk is already replaced then. Start for a disk whose cancelled build is still stopping, or whose Cancel call is still deleting objects (`cancelling`), waits up to 15 s for it, then answers 409; a build that is really running is 409 at once. Other Start errors are 400.
 
 ### VMI watcher and `sawRunning` guard
 
@@ -99,7 +100,7 @@ Do **not** mark a DataVolume Ready unless CDI `status.phase` is `Succeeded`.
 
 ## OpenShift and extension versions
 
-Two axes in the catalog: git tag **`v1.x.x`** (semver) and optional branch **`ocp-X.Y`** when PatternFly or APIs diverge. Image tags **always** `<semver>-ocp<major.minor>` (e.g. `1.1.1-ocp4.22`).
+Two axes in the catalog: git tag **`v1.x.x`** (semver) and optional branch **`ocp-X.Y`** when PatternFly or APIs diverge. Image tags **always** `<semver>-ocp<major.minor>` (e.g. `1.2.0-ocp4.22`).
 
 - Git: `main` tracks the newest supported minor (currently **4.22**).
 - PatternFly 6 on 4.22; do not mix PF majors on one branch.
@@ -119,7 +120,32 @@ Allowed product identity: plugin ID/namespace `oct-windows-builder`, CNV namespa
 
 ## Builder RBAC (not cluster-admin)
 
-The builder ServiceAccount can get/list/watch/create/update/patch/delete DataVolumes, DataSources, VirtualMachines, VirtualMachineInstances, ConfigMaps, and PersistentVolumeClaims; create `datavolumes/source` (CDI cross-namespace clone; parent `datavolumes` does not imply the subresource); get/list/watch/create/update/patch Templates; get/list StorageClasses; and in `oct-windows-builder` create Jobs/read pods (ISO El Torito patch) plus `datavolumes/source` create in that work namespace. It cannot manage unrelated cluster-scoped resources. Document this in README. Do not log BMC passwords, ISO URL userinfo, Autounattend passwords, or kube tokens.
+Roles and RoleBindings in exactly the three namespaces the builder works in, plus one cluster-wide read. `builder/rbac_test.go` checks every API call the code makes against `deploy/install.yaml` (and that every granted verb is used): change both together.
+
+| Namespace | Grants |
+| --- | --- |
+| `oct-windows-builder` (`POD_NAMESPACE`) | DataVolumes get/create/patch/delete; `datavolumes/source` create (CDI's clone check on the source namespace; parent `datavolumes` doesn't imply it); VirtualMachines get/create/delete; VirtualMachineInstances get/delete; ConfigMaps get/list/create/update/delete (build records, old `wb-sysprep-*` cleanup); Secrets create/delete (Autounattend, never read); PVCs get/delete; Jobs get/create/delete; pods get/list; `pods/log` get |
+| `openshift-virtualization-os-images` (`GOLDEN_IMAGE_NAMESPACE`) | DataVolumes get/create/delete; DataSources get/create/update |
+| `openshift` (`TEMPLATE_NAMESPACE`) | Templates get/create/update |
+| cluster-wide | ConfigMaps named `virtio-win` get/list (its namespace differs between distributions) |
+
+- Start requests for another golden-image or template namespace get a 400 (`targetError`), before any permission check: the builder writes the golden disk and Template hours later, without the caller's token. The template namespace only counts when a template is named.
+- `GET /api/v1/config` (same read check as the other GETs) returns `goldenNamespace` and `templateNamespace`. The plugin watches DataVolumes and DataSources in that golden namespace and Templates only in that template namespace (no cluster-wide Template list), offers only those Templates (`templatesInNamespace`), and sends no namespace for a custom Template or the golden disk, so the builder's configured ones apply. Never hardcode them in the plugin. When `checkAccess` says the user can't create DataVolumes in the golden namespace, Start build is disabled with a one-line note (building needs admin rights); Cancel is checked in the build record's golden namespace (falling back to the configured one), as the builder does. The builds list stays.
+- `GOLDEN_IMAGE_NAMESPACE` and `TEMPLATE_NAMESPACE` must match the Roles; they are not in `communitytools.io/preserve-env` (only `AUTH_MODE` is).
+- Both platform namespaces exist on every cluster with OpenShift Virtualization; the storefront refuses a bundle whose namespaces don't exist.
+- The ClusterRole and ClusterRoleBinding keep the name `oct-windows-builder`, so an update narrows the old broad ClusterRole in place.
+- The builder doesn't delete pods (KubeVirt removes the virt-launcher pod with its VMI; the garbage collector removes the ISO patch Job's pod, deleted with background propagation) and doesn't read StorageClasses.
+- Its own API client verifies the API server against the ServiceAccount CA (`ca.crt`); no `InsecureSkipVerify`.
+
+Document RBAC changes in README. Do not log BMC passwords, ISO URL userinfo, Autounattend passwords, or kube tokens.
+
+## Cleanup
+
+- **Success and cancel** (one `removeBuildObjects`): delete Secret `wb-sysprep-<disk>`, VM `wb-install-<disk>`, DataVolume and PVC `wb-install-<disk>`, Job `wb-noprompt-<disk>`, and `wb-iso-<disk>` only if its import didn't finish. A finished ISO is kept for the next build of the disk (same URL: no new download, and expired consumer links still work). On success, Ready is recorded before the cleanup, so a restart during cleanup can't turn the build into an Error.
+- **ISO patch Job** `wb-noprompt-<disk>`: deleted as soon as it succeeded and the ISO is annotated, and again by `removeBuildObjects` and `preflightCleanup`, always with `propagationPolicy=Background`. Its completed pod keeps the ISO PVC in use (deleting or replacing the ISO would wait for the Job's TTL), and a Job's default delete orphans the pod. Before the delete after success, the pod's log tail (capped, redacted) is copied into the builder log.
+- **Error:** everything stays for inspection (the install VM may still be running). The next build of the same disk replaces it; README "Cleanup" has the `oc delete` for a disk that won't be rebuilt.
+- **Start-up:** the builder deletes the `wb-sysprep-<disk>` ConfigMaps earlier versions left (the Autounattend), only after a clean 404 on that disk's install VM.
+- **Upgrades:** wait loops (`getRetrying`) retry a few 403/429/5xx/no-response errors, so a running build survives the RBAC being re-applied; the builder Deployment is `Recreate` (one builder at a time); `resume` skips a Template outside `TEMPLATE_NAMESPACE` (a record from an earlier version) and says so in the Ready message.
 
 ## Companion images
 
@@ -127,7 +153,7 @@ The deploy bundle (`catalog/deploy/oct-windows-builder.yaml` in the storefront) 
 
 | Image | Current version | Quay repo |
 | --- | --- | --- |
-| `oct-windows-builder-builder` | **1.1.1** | `quay.io/openshift-community-tools/oct-windows-builder-builder` |
+| `oct-windows-builder-builder` | **1.2.0** | `quay.io/openshift-community-tools/oct-windows-builder-builder` |
 
 The builder version should match the plugin version. After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
 

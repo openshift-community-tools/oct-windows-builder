@@ -5,8 +5,8 @@
 Standalone OpenShift Console plugin that builds **sysprepped** Windows disks for OpenShift Virtualization. Golden **DataVolumes** use the name OpenShift templates expect (`DATA_SOURCE_NAME`: `win10`, `win11`, `win2k16`, `win2k19`, `win2k22`, `win2k25`, or a custom DNS-1123 name).
 
 - **Plugin ID:** `oct-windows-builder`
-- **Version:** `1.1.1`
-- **Images:** `quay.io/<org>/oct-windows-builder:1.1.1-ocp4.22` / `:1.1.1-ocp4.21` and `quay.io/<org>/oct-windows-builder-builder:1.1.1-ocp4.22` / `:1.1.1-ocp4.21` (`<semver>-ocp<major.minor>`; same digest is OK)
+- **Version:** `1.2.0`
+- **Images:** `quay.io/<org>/oct-windows-builder:1.2.0-ocp4.22` / `:1.2.0-ocp4.21` and `quay.io/<org>/oct-windows-builder-builder:1.2.0-ocp4.22` / `:1.2.0-ocp4.21` (`<semver>-ocp<major.minor>`; same digest is OK)
 - **Route:** `/community-tools/compute/windows-builder` (Community Tools → **Compute**)
 - **Git branch:** `main` / optional `ocp-4.22` when PF/API differ
 
@@ -16,13 +16,13 @@ Validated on OpenShift **4.22** (PatternFly 6). Requires **OpenShift Virtualizat
 
 ## What it does
 
-1. Live **Windows family tiles** (not a dropdown) from cluster Templates (`windows10-*`, `windows11-*`, `windows2k16-*`, …). Size/workload variants are grouped. Custom DataVolume name is extra.
+1. Live **Windows family tiles** (not a dropdown) from the Templates in the builder's template namespace (`windows10-*`, `windows11-*`, `windows2k16-*`, …). Size/workload variants are grouped. Custom DataVolume name is extra.
 2. Progressive form: edition → ISO type (eval or consumer for win10/win11; eval only for servers) → optional consumer edition picker (Pro, Home, Education, Pro for Workstations, Pro Education) → Autounattend for that SKU → template (or DV only) → storage / Start build.
 3. **Start build** asks the in-cluster builder to import the ISO, boot a VM, unattended install, sysprep shutdown, clone to the golden DataVolume. Ready means CDI `status.phase=Succeeded`.
 
 ### Builder pipeline
 
-`Manager.run`: cleanup → Autounattend ConfigMap → HTTP ISO DataVolume → El Torito EFI patch → blank install DataVolume → install VM → `waitVMI` → delete VM → clone golden DV to `openshift-virtualization-os-images` → DataSource → optional Template → Ready.
+`Manager.run`: cleanup → Autounattend Secret → HTTP ISO DataVolume → El Torito EFI patch → blank install DataVolume → install VM → `waitVMI` → delete VM → clone golden DV to `openshift-virtualization-os-images` → DataSource → optional Template → Ready → delete the Secret and install disk.
 
 ### Key features
 
@@ -55,22 +55,53 @@ Do **not** hardcode environment-specific values (StorageClass names, ISO URLs, V
 
 ## Builder permissions
 
-The builder ServiceAccount is **not** cluster-admin. It can:
+The builder ServiceAccount is **not** cluster-admin. It has Roles in exactly the three namespaces it works in, and one cluster-wide read:
 
-| API | Verbs |
-| --- | --- |
-| `datavolumes`, `datasources` (CDI) | get, list, watch, create, update, patch, delete |
-| `datavolumes/source` (CDI clone; ClusterRole + work-NS Role) | create |
-| `virtualmachines`, `virtualmachineinstances` (KubeVirt) | get, list, watch, create, update, patch, delete |
-| `templates` (`template.openshift.io`) | get, list, watch, create, update, patch |
-| `configmaps`, `persistentvolumeclaims` | get, list, watch, create, update, patch, delete |
-| `jobs` (`batch`, namespace Role) | get, list, watch, create, delete |
-| `pods`, `pods/log` (namespace Role) | get, list (pods); get (logs) |
-| `storageclasses` | get, list |
+| Namespace | API | Verbs |
+| --- | --- | --- |
+| `oct-windows-builder` (its own) | `datavolumes` (CDI) | get, create, patch, delete |
+| | `datavolumes/source` (CDI clone check on the source namespace) | create |
+| | `virtualmachines` / `virtualmachineinstances` (KubeVirt) | get, create, delete / get, delete |
+| | `configmaps` (build records) | get, list, create, update, delete |
+| | `secrets` (the Autounattend; never read) | create, delete |
+| | `persistentvolumeclaims` | get, delete |
+| | `jobs` (`batch`, ISO patch) | get, create, delete |
+| | `pods`, `pods/log` | get, list (pods); get (logs) |
+| `openshift-virtualization-os-images` (`GOLDEN_IMAGE_NAMESPACE`) | `datavolumes`, `datasources` (CDI) | get, create, delete (DataVolumes); get, create, update (DataSources) |
+| `openshift` (`TEMPLATE_NAMESPACE`) | `templates` (`template.openshift.io`) | get, create, update |
+| cluster-wide | `configmaps` named `virtio-win` | get, list |
 
-Template/DV **reads** in the UI use the signed-in user’s console token.
+- Builds write golden images only to `GOLDEN_IMAGE_NAMESPACE` and update Templates only in `TEMPLATE_NAMESPACE`. The wizard asks the builder for both (`GET /api/v1/config`), lists DataVolumes in the first and Templates only in the second (you only need to be able to list Templates there); an API request for another namespace is refused with a message naming the configured one.
+- Both namespaces exist on every cluster with OpenShift Virtualization, which Windows Builder requires; the storefront refuses to install a bundle whose namespaces don't exist.
+- To use other namespaces, change the builder Deployment's env and the two Roles and RoleBindings together. Storefront updates restore the bundle's values; only `AUTH_MODE` is kept (`communitytools.io/preserve-env`).
+- The builder verifies the API server's certificate against its ServiceAccount CA.
+
+Template/DV **reads** in the UI use the signed-in user’s console token. Building needs admin rights: when you can't create DataVolumes in the golden namespace, the page says so and **Start build** is disabled, as is **Cancel** for builds in a namespace where you can't; you still see the builds.
 
 Do not log ISO credentials, Autounattend passwords, or API tokens. ISO URLs are logged as host/path only.
+
+## Cleanup
+
+The Autounattend can hold passwords, so the builder keeps it in Secret `wb-sysprep-<disk>` (namespace `oct-windows-builder`), mounted as the install VM's answer-file CD, never in a ConfigMap.
+
+- **Successful or cancelled build:** the builder deletes the Secret, the install VM `wb-install-<disk>`, the install disk `wb-install-<disk>` (60Gi by default), the ISO patch Job `wb-noprompt-<disk>` (deleted as soon as it finished, with its pod, which would keep the ISO in use) and an ISO import that didn't finish. A finished ISO import `wb-iso-<disk>` (12Gi by default) is kept: the next build of that disk with the same ISO URL reuses it, with no new download, even after a time-limited download link (such as a Windows 11 consumer link) has expired. The golden DataVolume, DataSource and Template stay. To drop a kept ISO: `oc -n oct-windows-builder delete datavolume/wb-iso-<disk>`.
+- **Failed build:** everything stays so you can look at it (the install VM may still be running). The next build of the same disk replaces it. To clean up a disk you won't rebuild:
+
+  ```bash
+  oc -n oct-windows-builder delete vm/wb-install-<disk> secret/wb-sysprep-<disk> \
+    job/wb-noprompt-<disk> datavolume/wb-install-<disk> datavolume/wb-iso-<disk> --ignore-not-found
+  ```
+
+- **Upgrade:** earlier versions left the Autounattend in ConfigMap `wb-sysprep-<disk>`. The builder deletes those when it starts, once it has confirmed that disk's install VM is gone. A build that is running during an update survives the few seconds in which the builder's new Roles are applied (its status checks retry), and the builder Deployment uses the `Recreate` strategy, so two builders never drive the same build. A resumed build that names a Template outside `TEMPLATE_NAMESPACE` (possible with earlier versions) still finishes the golden disk and DataSource; its Ready message says the Template was not updated. Earlier builders also orphaned the ISO patch Job's pod when they re-created the Job, and such a pod can hold an ISO PVC (deleting the ISO stays Terminating). When no build of that disk is running: `oc delete pod -n oct-windows-builder -l job-name=wb-noprompt-<disk>`.
+
+Removing the tool in the storefront only disables the plugin. To remove the builder completely, delete the RBAC outside its namespace first (bindings to its ServiceAccount must not outlive it), then the rest. Golden images, DataSources and Templates stay.
+
+```bash
+oc delete clusterrolebinding/oct-windows-builder clusterrole/oct-windows-builder
+oc -n openshift-virtualization-os-images delete rolebinding/oct-windows-builder role/oct-windows-builder
+oc -n openshift delete rolebinding/oct-windows-builder role/oct-windows-builder
+oc delete consoleplugin/oct-windows-builder namespace/oct-windows-builder
+```
 
 ## Build
 
@@ -82,7 +113,7 @@ cd builder && go test ./... && go build -o windows-builder .
 
 ## Catalog
 
-After **public** combined tags exist for **both** OpenShift minors (`:1.1.1-ocp4.22` and `:1.1.1-ocp4.21` for the plugin and builder), open a PR against storefront `catalog/community.yaml` using [`catalog-tool.yaml`](catalog-tool.yaml) **including** `spec.versions[]`. Until then the Compute tile may exist without installable versions. Register `catalog/deploy/oct-windows-builder.yaml` in `BUNDLED_DEPLOY`. Always publish both minor tags. Never catalog a (version, OpenShift minor) row unless that exact tag is public.
+After **public** combined tags exist for **both** OpenShift minors (`:1.2.0-ocp4.22` and `:1.2.0-ocp4.21` for the plugin and builder), open a PR against storefront `catalog/community.yaml` using [`catalog-tool.yaml`](catalog-tool.yaml) **including** `spec.versions[]`. Until then the Compute tile may exist without installable versions. Register `catalog/deploy/oct-windows-builder.yaml` in `BUNDLED_DEPLOY`. Always publish both minor tags. Never catalog a (version, OpenShift minor) row unless that exact tag is public.
 
 ## Deploy
 
