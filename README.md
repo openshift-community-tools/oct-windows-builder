@@ -5,8 +5,8 @@
 Standalone OpenShift Console plugin that builds **sysprepped** Windows disks for OpenShift Virtualization. Golden **DataVolumes** use the name OpenShift templates expect (`DATA_SOURCE_NAME`: `win10`, `win11`, `win2k16`, `win2k19`, `win2k22`, `win2k25`, or a custom DNS-1123 name).
 
 - **Plugin ID:** `oct-windows-builder`
-- **Version:** `1.2.0`
-- **Images:** `quay.io/<org>/oct-windows-builder:1.2.0-ocp4.22` / `:1.2.0-ocp4.21` and `quay.io/<org>/oct-windows-builder-builder:1.2.0-ocp4.22` / `:1.2.0-ocp4.21` (`<semver>-ocp<major.minor>`; same digest is OK)
+- **Version:** `1.2.1`
+- **Images:** `quay.io/<org>/oct-windows-builder:1.2.1-ocp4.22` / `:1.2.1-ocp4.21` and `quay.io/<org>/oct-windows-builder-builder:1.2.0-ocp4.22` / `:1.2.0-ocp4.21` (`<semver>-ocp<major.minor>`; same digest is OK)
 - **Route:** `/community-tools/compute/windows-builder` (Community Tools → **Compute**)
 - **Git branch:** `main` / optional `ocp-4.22` when PF/API differ
 
@@ -113,7 +113,7 @@ cd builder && go test ./... && go build -o windows-builder .
 
 ## Catalog
 
-The catalog entry lives in the storefront, in [`catalog/tools/oct-windows-builder.yaml`](https://github.com/openshift-community-tools/oct-storefront/blob/main/catalog/tools/oct-windows-builder.yaml), with the install bundle compiled into the storefront as `catalog/deploy/oct-windows-builder.yaml` (the same file as `deploy/install.yaml` here). A release adds rows there only after **public** combined tags exist for **both** OpenShift minors, for the plugin and the builder, and, while the bundle is compiled into the storefront, needs a storefront release (AGENTS.md, "How this module fits OCT"). Never catalog a (version, OpenShift minor) row unless that exact tag is public.
+The catalog entry lives in the storefront, in [`catalog/tools/oct-windows-builder.yaml`](https://github.com/openshift-community-tools/oct-storefront/blob/main/catalog/tools/oct-windows-builder.yaml), and each release from 1.2.1 on publishes its own install bundle, `deploy/bundle.yaml` (rendered from `deploy/install.yaml`, images pinned by digest), which the rows point at; it needs storefront 1.7.0 or later and no storefront release (AGENTS.md, "Releasing"). A release adds rows there only after **public** combined tags exist for **both** OpenShift minors, for the plugin and the builder. Never catalog a (version, OpenShift minor) row unless that exact tag is public.
 
 ## Deploy
 
