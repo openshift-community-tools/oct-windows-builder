@@ -4,6 +4,15 @@ This is **OpenShift Community Tools (OCT)**, a **community project**, not an off
 
 This repository is the **Windows Builder** ConsolePlugin. It is **not** the OCT storefront. Catalog hubs live in `oct-storefront`.
 
+## How this module fits OCT
+
+This repository is an OCT extension. Build and release it as the guide says: **[Building an OCT extension](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md)** (oct-storefront `docs/extension-standard.md`). When this file and the guide disagree, the guide wins; fix this file. The exception: released identifiers (routes, proxy aliases, ports, Service and ServiceAccount names) stay as they are, even where they differ from the guide's conventions.
+
+- **Shape:** plugin plus a backend: the builder (`builder/`, image `oct-windows-builder-builder`) behind the console proxy, with Roles in the namespaces it works in and one ClusterRole.
+- **Catalog entry:** oct-storefront `catalog/tools/oct-windows-builder.yaml`. After editing it, run `python3 scripts/gen-catalog.py` there; `catalog/community.yaml` is generated from the tool files and never edited by hand.
+- **Current release model: bundled in the storefront.** Clusters install the manifests compiled into the storefront, `catalog/deploy/oct-windows-builder.yaml` (registered in `BUNDLED_DEPLOY`; `deploy/install.yaml` here is the same file). Because the bundle has a backend Deployment besides the plugin (which the storefront counts as a companion), a storefront installs only the version that file matches. So until this module moves to its own bundle, every release needs a storefront release: the catalog pull request adds the two rows and regenerates that file from this repository, a maintainer releases the storefront with it, and clusters update the storefront before the tool (older storefronts say "update the storefront first").
+- **Moving to a module-owned bundle** ([guide, section 5](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#5-updating-an-existing-extension), "Moving an existing tool to module-owned bundles"): a release then renders a digest-pinned `deploy/bundle.yaml` with the storefront's `scripts/render-module-bundle.sh`, its rows pin it by `deployURL` and `deploySHA256`, and it needs no storefront release. The storefront's `catalog/deploy/oct-windows-builder.yaml` then freezes at the last version that installs from it. The repository is already in `openshift-community-tools`, as module-owned bundles require.
+
 ## Identifiers
 
 | | Value |
@@ -155,11 +164,11 @@ The deploy bundle (`catalog/deploy/oct-windows-builder.yaml` in the storefront) 
 | --- | --- | --- |
 | `oct-windows-builder-builder` | **1.2.0** | `quay.io/openshift-community-tools/oct-windows-builder-builder` |
 
-The builder version should match the plugin version. After rebuilding either image, update the deploy YAML in the storefront, rebuild the storefront image, and run `scripts/validate-catalog.sh`. See `oct-release-checklist.mdc`.
+The builder version should match the plugin version. After rebuilding either image, update its tag in `deploy/install.yaml`; the release then regenerates the storefront's `catalog/deploy/oct-windows-builder.yaml` and needs a storefront release (see "How this module fits OCT"), and `scripts/validate-catalog.sh` there checks the tags.
 
 ## Catalog tile
 
-Storefront `catalog/community.yaml`: `metadata.name: oct-windows-builder`, `consolePlugin: oct-windows-builder`, `spec.href: /community-tools/compute/windows-builder`, `category: compute`, `spec.icon: tiles/oct-windows-builder.svg`. Copy `catalog-tool.yaml` into a storefront PR. **Never catalog a (version, OpenShift minor) row unless that exact combined tag is public.**
+Storefront `catalog/tools/oct-windows-builder.yaml` (run `scripts/gen-catalog.py` after editing it): `metadata.name: oct-windows-builder`, `consolePlugin: oct-windows-builder`, `spec.href: /community-tools/compute/windows-builder`, `category: compute`, `spec.icon: tiles/oct-windows-builder.svg`. **Never catalog a (version, OpenShift minor) row unless that exact combined tag is public.**
 
 ## Add must go Ready
 

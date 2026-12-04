@@ -113,7 +113,7 @@ cd builder && go test ./... && go build -o windows-builder .
 
 ## Catalog
 
-After **public** combined tags exist for **both** OpenShift minors (`:1.2.0-ocp4.22` and `:1.2.0-ocp4.21` for the plugin and builder), open a PR against storefront `catalog/community.yaml` using [`catalog-tool.yaml`](catalog-tool.yaml) **including** `spec.versions[]`. Until then the Compute tile may exist without installable versions. Register `catalog/deploy/oct-windows-builder.yaml` in `BUNDLED_DEPLOY`. Always publish both minor tags. Never catalog a (version, OpenShift minor) row unless that exact tag is public.
+The catalog entry lives in the storefront, in [`catalog/tools/oct-windows-builder.yaml`](https://github.com/openshift-community-tools/oct-storefront/blob/main/catalog/tools/oct-windows-builder.yaml), with the install bundle compiled into the storefront as `catalog/deploy/oct-windows-builder.yaml` (the same file as `deploy/install.yaml` here). A release adds rows there only after **public** combined tags exist for **both** OpenShift minors, for the plugin and the builder, and, while the bundle is compiled into the storefront, needs a storefront release (AGENTS.md, "How this module fits OCT"). Never catalog a (version, OpenShift minor) row unless that exact tag is public.
 
 ## Deploy
 
