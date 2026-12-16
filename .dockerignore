@@ -4,7 +4,6 @@ dist
 .pnp.cjs
 .pnp.loader.mjs
 .git
-.cursor
 *.tgz
 builder/windows-builder
 builder/windows-builder.test
