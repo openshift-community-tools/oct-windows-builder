@@ -122,7 +122,7 @@ This plugin **does not** register the Community Tools section or hubs. Open from
 
 ## No environment-specific hardcoding
 
-Never bake in a lab StorageClass, ISO URL, VLAN, CIDR, hostname, or cluster domain. Omit PVC `storageClassName` (cluster default) or use a class the user picks from live StorageClasses. Optional: copy a class from an existing DV in `openshift-virtualization-os-images` — still no hardcoded class names. See `.cursor/rules/oct-no-env-hardcoding.mdc`.
+Never bake in a lab StorageClass, ISO URL, VLAN, CIDR, hostname, or cluster domain. Omit PVC `storageClassName` (cluster default) or use a class the user picks from live StorageClasses. Optional: copy a class from an existing DV in `openshift-virtualization-os-images` — still no hardcoded class names. See the guide's rule ([8.6](https://github.com/openshift-community-tools/oct-storefront/blob/main/docs/extension-standard.md#86-no-environment-hardcoding)).
 
 Allowed product identity: plugin ID/namespace `oct-windows-builder`, CNV namespaces `openshift-virtualization-os-images` and `openshift` (Templates).
 
